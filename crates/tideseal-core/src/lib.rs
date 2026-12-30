@@ -452,10 +452,12 @@ mod tests {
         assert_eq!(r.x_commitment, "94537815126050420168067");
         assert_eq!(r.pool_after, "47747899159663865546218488");
         assert_eq!(r.supply_after, "994747899159663865546218488");
+        // Bp1Result fields are raw wei strings (not human token amounts).
         assert_eq!(
-            parse_tokens(&r.redeem_remaining_after).unwrap(),
-            redeem - parse_tokens("157563.025210084033613445").unwrap()
+            r.redeem_remaining_after.parse::<u128>().unwrap(),
+            redeem - r.x_redeem.parse::<u128>().unwrap()
         );
+        assert_eq!(r.redeem_remaining_after, "29842436974789915966386555");
     }
 
     #[test]
