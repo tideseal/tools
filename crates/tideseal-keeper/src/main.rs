@@ -477,7 +477,7 @@ async fn build_status<P: Provider>(
                         Ok(raw) => match observeCall::abi_decode_returns(&raw) {
                             Ok(r) if r.tickCumulatives.len() == 2 => {
                                 let (Some(older), Some(newer)) =
-                                    (r.tickCumulatives.get(0), r.tickCumulatives.get(1))
+                                    (r.tickCumulatives.first(), r.tickCumulatives.get(1))
                                 else {
                                     unreachable!()
                                 };
@@ -815,16 +815,27 @@ async fn estimate_grow_chunk<P: Provider>(
     }
 }
 
-async fn grow_oracle_to_target<P: Provider>(
-    provider: &P,
-    pool: Address,
+#[derive(Debug, Clone, Copy)]
+struct GrowPlan {
     target: u16,
     chunk: u16,
     max_gas: u64,
     max_chunks: u32,
+}
+
+async fn grow_oracle_to_target<P: Provider>(
+    provider: &P,
+    pool: Address,
+    plan: &GrowPlan,
     dry_run: bool,
     from: Option<Address>,
 ) -> Result<()> {
+    let GrowPlan {
+        target,
+        chunk,
+        max_gas,
+        max_chunks,
+    } = *plan;
     let slot = read_slot0(provider, pool).await?;
     let start_next = slot.observation_cardinality_next;
     if start_next >= target {
@@ -953,21 +964,17 @@ async fn cmd_grow_oracle(cli: &Cli, args: &GrowArgs) -> Result<()> {
     if args.chunk == 0 {
         bail!("--chunk must be >= 1");
     }
+    let plan = GrowPlan {
+        target: args.target_cardinality,
+        chunk: args.chunk,
+        max_gas: args.max_gas,
+        max_chunks: args.max_chunks,
+    };
     if args.dry_run {
         let provider =
             ProviderBuilder::new().connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
         let pool = resolve_pool(&provider, cli).await?;
-        grow_oracle_to_target(
-            &provider,
-            pool,
-            args.target_cardinality,
-            args.chunk,
-            args.max_gas,
-            args.max_chunks,
-            true,
-            None,
-        )
-        .await
+        grow_oracle_to_target(&provider, pool, &plan, true, None).await
     } else {
         let signer = load_signer()?;
         let from = signer.address();
@@ -975,17 +982,7 @@ async fn cmd_grow_oracle(cli: &Cli, args: &GrowArgs) -> Result<()> {
             .wallet(signer)
             .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
         let pool = resolve_pool(&provider, cli).await?;
-        grow_oracle_to_target(
-            &provider,
-            pool,
-            args.target_cardinality,
-            args.chunk,
-            args.max_gas,
-            args.max_chunks,
-            false,
-            Some(from),
-        )
-        .await
+        grow_oracle_to_target(&provider, pool, &plan, false, Some(from)).await
     }
 }
 
