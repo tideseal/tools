@@ -5,8 +5,8 @@
 //! where integer math matters:
 //! - [`tick_to_sqrt_x96`]: exact port of Uniswap v3-core `TickMath.getSqrtRatioAtTick`
 //!   (constants/method from Uniswap v3-core, GPL-2.0-or-later; this port is MIT).
-//! - [`bootstrap_params`]: tick range, initial `sqrtPriceX96` and Tebus... Redeem strike
-//!   price from FDV targets and a BNB/USD snapshot.
+//! - [`bootstrap_params`]: tick range, initial `sqrtPriceX96` and redeem strike price
+//!   from FDV targets and a BNB/USD snapshot.
 //! - [`month_index`], [`redeem_quota`], [`redeem_cost`], [`redeem_entitlement`],
 //!   [`commitment_claimable`]: founder pool schedule helpers.
 //! - [`bp1_burn`]: FounderPool pro-rata burn (BP1) math.
@@ -76,8 +76,14 @@ pub fn tick_to_sqrt_x96(tick: i32) -> Result<BigUint, String> {
         ratio = ((BigUint::from(1u8) << 256) - 1u8) / ratio;
     }
 
-    let low32 = &ratio & ((BigUint::from(1u8) << 32) - 1u8);
-    let sqrt = (ratio >> 32) + if low32.is_zero() { BigUint::ZERO } else { BigUint::from(1u8) };
+    let mask: BigUint = (BigUint::from(1u8) << 32) - BigUint::from(1u8);
+    let low32: BigUint = &ratio & &mask;
+    let sqrt: BigUint = (ratio >> 32)
+        + if low32.is_zero() {
+            BigUint::ZERO
+        } else {
+            BigUint::from(1u8)
+        };
     Ok(sqrt)
 }
 
@@ -196,7 +202,8 @@ pub fn redeem_quota(redeem_remaining: u128, month: u64) -> u128 {
 pub fn redeem_cost(tokens_wei: u128, strike_per_token_wei: u128) -> Result<u128, String> {
     let prod = BigUint::from(tokens_wei) * BigUint::from(strike_per_token_wei);
     let cost = prod / BigUint::from(WAD);
-    cost.to_u128().ok_or_else(|| "redeem cost overflow".to_string())
+    cost.to_u128()
+        .ok_or_else(|| "redeem cost overflow".to_string())
 }
 
 /// Redeem unlock numerator over 48: 0 until month 12, then 1..48 for months 13..60, 48 afterwards.
@@ -239,7 +246,8 @@ pub struct Bp1Result {
 }
 
 fn to_u128_big(v: BigUint) -> Result<u128, String> {
-    v.to_u128().ok_or_else(|| "value does not fit u128".to_string())
+    v.to_u128()
+        .ok_or_else(|| "value does not fit u128".to_string())
 }
 
 /// FounderPool BP1: x = pool * engineBurned / (supplyBefore - pool), split pro-rata over current
@@ -279,10 +287,18 @@ pub fn bp1_burn(
     }
 
     let x_big = (big(pool) * big(engine_burned)) / (big(supply_before) - big(pool));
-    let x = if x_big > big(pool) { pool } else { to_u128_big(x_big)? };
+    let x = if x_big > big(pool) {
+        pool
+    } else {
+        to_u128_big(x_big)?
+    };
 
     let xt_big = (big(x) * big(redeem_remaining)) / big(pool);
-    let x_redeem = if xt_big > big(redeem_remaining) { redeem_remaining } else { to_u128_big(xt_big)? };
+    let x_redeem = if xt_big > big(redeem_remaining) {
+        redeem_remaining
+    } else {
+        to_u128_big(xt_big)?
+    };
     let mut x_commitment = x - x_redeem;
     let mut x_redeem = x_redeem;
     if x_commitment > commitment_unvested {
@@ -319,12 +335,22 @@ pub fn parse_tokens(s: &str) -> Result<u128, String> {
     if frac_part.len() > 18 {
         return Err("more than 18 decimals".into());
     }
-    let int: u128 = if int_part.is_empty() { 0 } else { int_part.parse().map_err(|_| "bad integer part")? };
-    let mut frac: u128 = if frac_part.is_empty() { 0 } else { frac_part.parse().map_err(|_| "bad fraction")? };
+    let int: u128 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().map_err(|_| "bad integer part")?
+    };
+    let mut frac: u128 = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().map_err(|_| "bad fraction")?
+    };
     for _ in frac_part.len()..18 {
         frac = frac.checked_mul(10).ok_or("overflow")?;
     }
-    int.checked_mul(WAD).and_then(|v| v.checked_add(frac)).ok_or_else(|| "amount overflow".into())
+    int.checked_mul(WAD)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| "amount overflow".into())
 }
 
 /// Format token wei as a decimal TSEA amount (no thousands separators, trailing zeros trimmed).
@@ -349,13 +375,17 @@ mod tests {
             tick_to_sqrt_x96(-137300).unwrap().to_string(),
             "82717428958085900124796475"
         );
-        assert_eq!(tick_to_sqrt_x96(0).unwrap().to_string(), "79228162514264337593543950336");
+        assert_eq!(
+            tick_to_sqrt_x96(0).unwrap().to_string(),
+            "79228162514264337593543950336"
+        );
         assert!(tick_to_sqrt_x96(MAX_TICK + 1).is_err());
     }
 
     #[test]
     fn bootstrap_params_token0_match_contract_fork() {
-        let p = bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
+        let p =
+            bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
         assert_eq!(p.tick_lower, -137300);
         assert_eq!(p.tick_upper, -75150);
         assert_eq!(p.expected_tick, -137300);
@@ -365,7 +395,8 @@ mod tests {
 
     #[test]
     fn bootstrap_params_token1() {
-        let p = bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, false, 50).unwrap();
+        let p =
+            bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, false, 50).unwrap();
         assert_eq!(p.tick_lower, 75100);
         assert_eq!(p.tick_upper, 137250);
         assert_eq!(p.expected_tick, 137250);
@@ -397,8 +428,14 @@ mod tests {
         assert_eq!(redeem_unlock_numerator(61), 48);
         assert_eq!(redeem_entitlement(q, 24), parse_tokens("62500").unwrap());
         assert_eq!(redeem_entitlement(q, 60), q);
-        assert_eq!(commitment_claimable(parse_tokens("4000000").unwrap(), 0, 23), 0);
-        assert_eq!(commitment_claimable(parse_tokens("4000000").unwrap(), 0, 24), parse_tokens("4000000").unwrap());
+        assert_eq!(
+            commitment_claimable(parse_tokens("4000000").unwrap(), 0, 23),
+            0
+        );
+        assert_eq!(
+            commitment_claimable(parse_tokens("4000000").unwrap(), 0, 24),
+            parse_tokens("4000000").unwrap()
+        );
     }
 
     #[test]
@@ -415,13 +452,19 @@ mod tests {
         assert_eq!(r.x_commitment, "94537815126050420168067");
         assert_eq!(r.pool_after, "47747899159663865546218488");
         assert_eq!(r.supply_after, "994747899159663865546218488");
-        assert_eq!(parse_tokens(&r.redeem_remaining_after).unwrap(), redeem - parse_tokens("157563.025210084033613445").unwrap());
+        assert_eq!(
+            parse_tokens(&r.redeem_remaining_after).unwrap(),
+            redeem - parse_tokens("157563.025210084033613445").unwrap()
+        );
     }
 
     #[test]
     fn tokens_roundtrip() {
         assert_eq!(format_tokens(parse_tokens("30000000").unwrap()), "30000000");
-        assert_eq!(format_tokens(parse_tokens("0.000000000000000001").unwrap()), "0.000000000000000001");
+        assert_eq!(
+            format_tokens(parse_tokens("0.000000000000000001").unwrap()),
+            "0.000000000000000001"
+        );
         assert!(parse_tokens("1.1234567890123456789").is_err());
     }
 }

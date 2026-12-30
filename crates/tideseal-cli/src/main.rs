@@ -4,12 +4,16 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use tideseal_core::{
-    bootstrap_params, bp1_burn, commitment_claimable, format_tokens, month_index, parse_tokens, redeem_cost,
-    redeem_entitlement, redeem_quota, redeem_unlock_numerator,
+    bootstrap_params, bp1_burn, commitment_claimable, format_tokens, month_index, parse_tokens,
+    redeem_cost, redeem_entitlement, redeem_quota, redeem_unlock_numerator,
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "tideseal", version, about = "TIDESEAL offline toolkit (pure Rust math)")]
+#[command(
+    name = "tideseal",
+    version,
+    about = "TIDESEAL offline toolkit (pure Rust math)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -108,7 +112,10 @@ fn run() -> Result<(), String> {
                 matches!(token_position, TokenPosition::Token0),
                 tick_spacing,
             )?;
-            println!("{}", serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?
+            );
         }
         Commands::Schedule {
             launch,
@@ -150,7 +157,10 @@ fn run() -> Result<(), String> {
                 "commitment_claimable_tokens": format_tokens(claimable_commitment),
                 "commitment_transferable": month >= 24,
             });
-            println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
         }
         Commands::Bp1 {
             supply,
@@ -175,7 +185,10 @@ fn run() -> Result<(), String> {
                 "pool_after_tokens": format_tokens(r.pool_after.parse::<u128>().map_err(|e| e.to_string())?),
                 "supply_after_tokens": format_tokens(r.supply_after.parse::<u128>().map_err(|e| e.to_string())?),
             });
-            println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
         }
     }
     Ok(())
