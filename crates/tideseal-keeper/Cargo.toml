@@ -1,0 +1,19 @@
+[package]
+name = "tideseal-keeper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Permissionless keeper for TIDESEAL BurnEngine and Pancake v3 oracle growth"
+
+[[bin]]
+name = "tideseal-keeper"
+path = "src/main.rs"
+
+[dependencies]
+alloy = { version = "2", features = ["essentials"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tideseal-core = { path = "../tideseal-core" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

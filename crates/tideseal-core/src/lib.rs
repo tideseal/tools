@@ -10,6 +10,8 @@
 //! - [`month_index`], [`redeem_quota`], [`redeem_cost`], [`redeem_entitlement`],
 //!   [`commitment_claimable`]: founder pool schedule helpers.
 //! - [`bp1_burn`]: FounderPool pro-rata burn (BP1) math.
+//! - [`mean_tick`], [`quote_at_tick`], [`tide_engine_quote`]: BurnEngine TWAP mean tick and
+//!   exact-output quote math.
 //!
 //! Nothing here performs network calls or handles private keys.
 
@@ -25,6 +27,11 @@ pub const REDEEM_VEST_MONTHS: u64 = 48;
 pub const COMMITMENT_LOCK_MONTHS: u64 = 24;
 pub const BPS: u128 = 10_000;
 pub const WAD: u128 = 1_000_000_000_000_000_000;
+/// PancakeSwap v3 pool fee tier 2500 = 0.25%, expressed in bps.
+pub const POOL_FEE_BPS: u128 = 25;
+pub const MIN_TICK: i32 = -MAX_TICK;
+pub const MIN_TICK_I24: i32 = -8_388_608;
+pub const MAX_TICK_I24: i32 = 8_388_607;
 
 /// Multiplicative constants for bits 0x2 .. 0x80000 of Uniswap v3-core TickMath.
 const TICK_MATH_MAGIC: [&str; 19] = [
@@ -85,6 +92,56 @@ pub fn tick_to_sqrt_x96(tick: i32) -> Result<BigUint, String> {
             BigUint::from(1u8)
         };
     Ok(sqrt)
+}
+
+/// Arithmetic-mean tick of a cumulative tick delta over `window` seconds, rounded toward
+/// negative infinity, matching BurnEngine `_meanTick`. The result must fit in int24.
+pub fn mean_tick(delta_cum: i128, window: u64) -> Result<i32, String> {
+    if window == 0 {
+        return Err("window must be > 0".into());
+    }
+    let w = window as i128;
+    let mut t = delta_cum / w;
+    if delta_cum < 0 && delta_cum % w != 0 {
+        t -= 1;
+    }
+    if !(i128::from(MIN_TICK_I24)..=i128::from(MAX_TICK_I24)).contains(&t) {
+        return Err(format!("mean tick out of int24 range: {t}"));
+    }
+    Ok(t as i32)
+}
+
+/// Quote `base_amount` of base token in quote token at `tick`, matching BurnEngine
+/// `_quoteAtTick`. `base_is_token0` is true when the base token address sorts before the
+/// quote token address (baseToken < quoteToken in Solidity).
+pub fn quote_at_tick(tick: i32, base_amount: u128, base_is_token0: bool) -> Result<u128, String> {
+    let s = tick_to_sqrt_x96(tick)?;
+    let s2 = &s * &s;
+    let two_192 = BigUint::from(1u8) << 192;
+    let out = if base_is_token0 {
+        (s2 * BigUint::from(base_amount)) / two_192
+    } else {
+        (BigUint::from(base_amount) * two_192) / s2
+    };
+    out.to_u128().ok_or_else(|| "quote overflow".to_string())
+}
+
+/// TSEA output quoted by Tide Engine for a WBNB `spend` at `mean_tick`, after deducting the
+/// 0.25% pool fee and applying the hard `max_buy` cap. `token_is_token0` tells whether TSEA
+/// sorts before WBNB (BurnEngine `tokenIsToken0`).
+pub fn tide_engine_quote(
+    mean_tick: i32,
+    spend: u128,
+    token_is_token0: bool,
+    max_buy: u128,
+) -> Result<u128, String> {
+    let spend_after_fee = spend
+        .checked_mul(BPS - POOL_FEE_BPS)
+        .ok_or_else(|| "spend overflow".to_string())?
+        / BPS;
+    // WBNB is token0 exactly when TSEA is token1.
+    let quote = quote_at_tick(mean_tick, spend_after_fee, !token_is_token0)?;
+    Ok(quote.min(max_buy))
 }
 
 /// Floor `log_1.0001(price)` then floor to a multiple of `spacing`.
@@ -401,6 +458,41 @@ mod tests {
         assert_eq!(p.tick_upper, 137250);
         assert_eq!(p.expected_tick, 137250);
         assert_eq!(p.strike_per_token_wei, "1091703056768");
+    }
+
+    #[test]
+    fn mean_tick_floor_division() {
+        assert_eq!(mean_tick(3_600 * 123, 3_600).unwrap(), 123);
+        assert_eq!(mean_tick(7_199, 3_600).unwrap(), 1);
+        assert_eq!(mean_tick(-1, 3_600).unwrap(), -1);
+        assert_eq!(mean_tick(-3_600, 3_600).unwrap(), -1);
+        assert_eq!(mean_tick(-3_601, 3_600).unwrap(), -2);
+        assert!(mean_tick(0, 0).is_err());
+        assert!(mean_tick(i128::from(i32::MAX) * 3_600, 3_600).is_err());
+    }
+
+    #[test]
+    fn quote_matches_burn_engine_solidity_vector() {
+        // BurnEngine.t.sol test_SettleEpochBuysBurnsAndNotifies: TSEA = token1, WBNB = token0,
+        // meanTick = 138155, spend = 0.25 WBNB -> 249375000000000000 after the 0.25% fee.
+        let spend_after_fee = 249_375_000_000_000_000u128;
+        let out = quote_at_tick(138_155, spend_after_fee, true).unwrap();
+        assert_eq!(out, 249_200_177_882_703_869_728_427);
+        let back = quote_at_tick(138_155, out, false).unwrap();
+        assert!(back.abs_diff(spend_after_fee) <= 2, "back={back}");
+
+        assert_eq!(quote_at_tick(0, 123_456, true).unwrap(), 123_456);
+        assert_eq!(quote_at_tick(0, 123_456, false).unwrap(), 123_456);
+
+        let max_buy = 5_000_000 * WAD;
+        assert_eq!(
+            tide_engine_quote(138_155, 250_000_000_000_000_000, false, max_buy).unwrap(),
+            249_200_177_882_703_869_728_427
+        );
+        assert_eq!(
+            tide_engine_quote(138_155, 250_000_000_000_000_000, false, 1_000 * WAD).unwrap(),
+            1_000 * WAD
+        );
     }
 
     #[test]

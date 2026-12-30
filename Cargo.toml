@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tideseal-core", "crates/tideseal-cli"]
+members = ["crates/tideseal-core", "crates/tideseal-cli", "crates/tideseal-keeper"]
 
 [workspace.package]
 version = "0.1.0"

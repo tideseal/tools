@@ -1,0 +1,1223 @@
+//! `tideseal-keeper` — permissionless automation for TIDESEAL ($TSEA).
+//!
+//! Two jobs, no privileges:
+//! 1. Grow PancakeSwap v3 oracle cardinality in gas-bounded chunks
+//!    (`increaseObservationCardinalityNext` writes every slot upfront).
+//! 2. Simulate and call `BurnEngine.settleEpoch()` inside the 30-minute settlement window.
+//!
+//! The keeper key is read only from `TIDESEAL_KEEPER_KEY`. Commands with `--dry-run` never
+//! need a key and never send a transaction.
+
+use std::time::Duration;
+
+use alloy::{
+    eips::BlockNumberOrTag,
+    network::TransactionBuilder,
+    primitives::{Address, I256, U256},
+    providers::{Provider, ProviderBuilder},
+    rpc::types::TransactionRequest,
+    signers::local::PrivateKeySigner,
+    sol,
+    sol_types::SolCall,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use tideseal_core::{mean_tick, tide_engine_quote, BPS, POOL_FEE_BPS};
+
+sol! {
+    function slot0() external view returns (
+        uint256 sqrtPriceX96,
+        int256 tick,
+        uint16 observationIndex,
+        uint16 observationCardinality,
+        uint16 observationCardinalityNext,
+        uint32 feeProtocol,
+        bool unlocked
+    );
+    function increaseObservationCardinalityNext(uint16 observationCardinalityNext) external;
+    function observe(uint32[] calldata secondsAgos) external view returns (
+        int256[] memory tickCumulatives,
+        uint256[] memory secondsPerLiquidityCumulativeX128s
+    );
+    function startTime() external view returns (uint256);
+    function epochDuration() external view returns (uint256);
+    function twapWindow() external view returns (uint256);
+    function maxSettleDelay() external view returns (uint256);
+    function minSpend() external view returns (uint256);
+    function spendBps() external view returns (uint256);
+    function maxSpendPerEpoch() external view returns (uint256);
+    function maxBuyPerEpoch() external view returns (uint256);
+    function maxTwapRiseTicks() external view returns (int256);
+    function tokenIsToken0() external view returns (bool);
+    function lastFinalizedEpoch() external view returns (uint256);
+    function lastTwapSet() external view returns (bool);
+    function lastTseaTick() external view returns (int256);
+    function pool() external view returns (address);
+    function WBNB() external view returns (address);
+    function balanceOf(address owner) external view returns (uint256);
+    function settleEpoch() external;
+}
+
+const KEY_ENV: &str = "TIDESEAL_KEEPER_KEY";
+const DEFAULT_RPC: &str = "https://bsc-rpc.publicnode.com";
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "tideseal-keeper",
+    version,
+    about = "Permissionless keeper for TIDESEAL BurnEngine and Pancake v3 oracle growth"
+)]
+struct Cli {
+    /// BNB Chain RPC endpoint (read-only or with archive history for TWAP).
+    #[arg(long, env = "TIDESEAL_RPC_URL", global = true, default_value = DEFAULT_RPC)]
+    rpc_url: String,
+    /// BurnEngine address.
+    #[arg(long, env = "TIDESEAL_ENGINE", global = true)]
+    engine: Option<Address>,
+    /// Pool address (only needed for `grow-oracle` when --engine is omitted).
+    #[arg(long, env = "TIDESEAL_POOL", global = true)]
+    pool: Option<Address>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Print a Tide Report JSON for the engine and pool.
+    Status {
+        #[arg(long, env = "TIDESEAL_ORACLE_TARGET", default_value_t = 16_000)]
+        target_cardinality: u16,
+    },
+    /// Grow observationCardinalityNext to the target in chunks. Never requires a key with --dry-run.
+    GrowOracle {
+        #[arg(long, env = "TIDESEAL_ORACLE_TARGET", default_value_t = 16_000)]
+        target_cardinality: u16,
+        #[arg(long, default_value_t = 500)]
+        chunk: u16,
+        /// Maximum gas limit accepted for one transaction.
+        #[arg(long, default_value_t = 20_000_000)]
+        max_gas: u64,
+        #[arg(long, default_value_t = 64)]
+        max_chunks: u32,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Simulate and call settleEpoch() if the current epoch is inside its settlement window.
+    Settle {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run settlement and oracle growth in a polling loop.
+    Run {
+        #[arg(long, env = "TIDESEAL_ORACLE_TARGET", default_value_t = 16_000)]
+        target_cardinality: u16,
+        #[arg(long, default_value_t = 500)]
+        chunk: u16,
+        #[arg(long, default_value_t = 20_000_000)]
+        max_gas: u64,
+        #[arg(long, default_value_t = 10)]
+        poll_seconds: u64,
+        /// Run one cycle and exit.
+        #[arg(long)]
+        once: bool,
+        /// Do not grow oracle cardinality in this loop.
+        #[arg(long)]
+        no_oracle: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PoolState {
+    sqrt_price_x96: String,
+    tick: i64,
+    observation_index: u16,
+    observation_cardinality: u16,
+    observation_cardinality_next: u16,
+}
+
+#[derive(Debug, Clone)]
+struct EngineSnapshot {
+    pool: Address,
+    wbnb: Address,
+    start_time: u64,
+    epoch_duration: u64,
+    twap_window: u64,
+    max_settle_delay: u64,
+    min_spend: u128,
+    spend_bps: u64,
+    max_spend_per_epoch: u128,
+    max_buy_per_epoch: u128,
+    max_twap_rise_ticks: i64,
+    token_is_token0: bool,
+    last_finalized_epoch: u64,
+    last_twap_set: bool,
+    last_tsea_tick: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EngineParamsReport {
+    start_time: u64,
+    epoch_duration: u64,
+    twap_window: u64,
+    max_settle_delay: u64,
+    min_spend_wei: String,
+    spend_bps: u64,
+    max_spend_per_epoch_wei: String,
+    max_buy_per_epoch_wei: String,
+    max_twap_rise_ticks: i64,
+    token_is_token0: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EngineStateReport {
+    last_finalized_epoch: u64,
+    last_twap_set: bool,
+    last_tsea_tick: i64,
+    reservoir_wbnb_wei: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EpochInfo {
+    /// "too_early" | "nothing_to_settle" | "expired" | "window_open"
+    phase: String,
+    epoch: Option<u64>,
+    boundary_timestamp: Option<u64>,
+    delta_seconds: Option<u64>,
+    settle_deadline_timestamp: Option<u64>,
+    next_boundary_timestamp: Option<u64>,
+    seconds_to_next_boundary: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SpendReport {
+    planned_spend_wei: String,
+    spend_after_fee_wei: String,
+    below_min_spend: bool,
+    quote_tsea_out_wei: Option<String>,
+    desired_tsea_out_wei: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OracleReport {
+    observation_index: u16,
+    observation_cardinality: u16,
+    observation_cardinality_next: u16,
+    target_cardinality: u16,
+    below_target: bool,
+    sqrt_price_x96: String,
+    tick: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TwapReport {
+    oracle_ready: bool,
+    mean_tick: Option<i64>,
+    tsea_tick: Option<i64>,
+    breaker_would_skip: Option<bool>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StatusReport {
+    chain_id: u64,
+    block_number: u64,
+    block_timestamp: u64,
+    engine: String,
+    pool: String,
+    wbnb: String,
+    params: EngineParamsReport,
+    state: EngineStateReport,
+    epoch: EpochInfo,
+    spend: SpendReport,
+    oracle: OracleReport,
+    twap: TwapReport,
+    recommended_action: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SettleOutcome {
+    action: String,
+    reason: Option<String>,
+    tx_hash: Option<String>,
+    block_number: Option<u64>,
+    gas_used: Option<String>,
+    gas_estimate: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TxOutcome {
+    tx_hash: String,
+    block_number: Option<u64>,
+    gas_used: u128,
+    success: bool,
+}
+
+fn as_u64(v: U256) -> Result<u64> {
+    v.try_into()
+        .map_err(|_| anyhow!("uint256 does not fit u64"))
+}
+
+fn as_u128(v: U256) -> Result<u128> {
+    v.try_into()
+        .map_err(|_| anyhow!("uint256 does not fit u128"))
+}
+
+fn i256_to_i128(v: I256) -> Result<i128> {
+    v.to_string()
+        .parse::<i128>()
+        .map_err(|_| anyhow!("int256 does not fit i128: {v}"))
+}
+
+fn i256_to_i64(v: I256) -> Result<i64> {
+    v.to_string()
+        .parse::<i64>()
+        .map_err(|_| anyhow!("int256 does not fit i64: {v}"))
+}
+
+fn short_err(err: &anyhow::Error) -> String {
+    let s = format!("{err:#}");
+    if s.chars().count() > 220 {
+        let cut: String = s.chars().take(220).collect();
+        format!("{cut}...")
+    } else {
+        s
+    }
+}
+
+async fn eth_call<P: Provider>(provider: &P, to: Address, data: Vec<u8>) -> Result<Vec<u8>> {
+    let tx = TransactionRequest::default().with_to(to).with_input(data);
+    let out = provider
+        .call(&tx)
+        .await
+        .with_context(|| format!("eth_call to {to} failed"))?;
+    Ok(out.to_vec())
+}
+
+macro_rules! read_no_arg {
+    ($provider:expr, $to:expr, $call:ident) => {{
+        let raw = eth_call($provider, $to, $call {}.abi_encode()).await?;
+        $call::abi_decode_returns(&raw)
+            .with_context(|| format!("failed to decode {}", stringify!($call)))?
+    }};
+}
+
+async fn read_slot0<P: Provider>(provider: &P, pool: Address) -> Result<PoolState> {
+    let raw = eth_call(provider, pool, slot0Call {}.abi_encode()).await?;
+    let r = slot0Call::abi_decode_returns(&raw).context("failed to decode slot0")?;
+    Ok(PoolState {
+        sqrt_price_x96: r.sqrtPriceX96.to_string(),
+        tick: i256_to_i64(r.tick)?,
+        observation_index: r.observationIndex,
+        observation_cardinality: r.observationCardinality,
+        observation_cardinality_next: r.observationCardinalityNext,
+    })
+}
+
+async fn read_engine<P: Provider>(provider: &P, engine: Address) -> Result<EngineSnapshot> {
+    let start_time = as_u64(read_no_arg!(provider, engine, startTimeCall))?;
+    let epoch_duration = as_u64(read_no_arg!(provider, engine, epochDurationCall))?;
+    let twap_window = as_u64(read_no_arg!(provider, engine, twapWindowCall))?;
+    let max_settle_delay = as_u64(read_no_arg!(provider, engine, maxSettleDelayCall))?;
+    let min_spend = as_u128(read_no_arg!(provider, engine, minSpendCall))?;
+    let spend_bps = as_u64(read_no_arg!(provider, engine, spendBpsCall))?;
+    let max_spend_per_epoch = as_u128(read_no_arg!(provider, engine, maxSpendPerEpochCall))?;
+    let max_buy_per_epoch = as_u128(read_no_arg!(provider, engine, maxBuyPerEpochCall))?;
+    let max_twap_rise_ticks = i256_to_i64(read_no_arg!(provider, engine, maxTwapRiseTicksCall))?;
+    let token_is_token0 = read_no_arg!(provider, engine, tokenIsToken0Call);
+    let last_finalized_epoch = as_u64(read_no_arg!(provider, engine, lastFinalizedEpochCall))?;
+    let last_twap_set = read_no_arg!(provider, engine, lastTwapSetCall);
+    let last_tsea_tick = i256_to_i64(read_no_arg!(provider, engine, lastTseaTickCall))?;
+    let pool = read_no_arg!(provider, engine, poolCall);
+    let wbnb = read_no_arg!(provider, engine, WBNBCall);
+
+    Ok(EngineSnapshot {
+        pool,
+        wbnb,
+        start_time,
+        epoch_duration,
+        twap_window,
+        max_settle_delay,
+        min_spend,
+        spend_bps,
+        max_spend_per_epoch,
+        max_buy_per_epoch,
+        max_twap_rise_ticks,
+        token_is_token0,
+        last_finalized_epoch,
+        last_twap_set,
+        last_tsea_tick,
+    })
+}
+
+async fn read_erc20_balance<P: Provider>(
+    provider: &P,
+    token: Address,
+    owner: Address,
+) -> Result<u128> {
+    let raw = eth_call(provider, token, balanceOfCall { owner }.abi_encode()).await?;
+    let v = balanceOfCall::abi_decode_returns(&raw).context("failed to decode balanceOf")?;
+    as_u128(v)
+}
+
+fn evaluate_epoch(
+    now: u64,
+    start: u64,
+    duration: u64,
+    max_delay: u64,
+    last_finalized: u64,
+) -> Result<EpochInfo> {
+    if duration == 0 {
+        bail!("epochDuration is zero");
+    }
+    let first_boundary = start
+        .checked_add(duration)
+        .context("startTime + epochDuration overflow")?;
+    if now < first_boundary {
+        return Ok(EpochInfo {
+            phase: "too_early".into(),
+            epoch: None,
+            boundary_timestamp: None,
+            delta_seconds: None,
+            settle_deadline_timestamp: None,
+            next_boundary_timestamp: Some(first_boundary),
+            seconds_to_next_boundary: Some(first_boundary - now),
+        });
+    }
+
+    let k = (now - start) / duration;
+    let boundary = k
+        .checked_mul(duration)
+        .and_then(|d| start.checked_add(d))
+        .context("epoch boundary overflow")?;
+    let delta = now - boundary;
+    let next_boundary = k
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(duration))
+        .and_then(|n| start.checked_add(n));
+
+    let phase = if k <= last_finalized {
+        "nothing_to_settle"
+    } else if delta > max_delay {
+        "expired"
+    } else {
+        "window_open"
+    };
+
+    Ok(EpochInfo {
+        phase: phase.into(),
+        epoch: Some(k),
+        boundary_timestamp: Some(boundary),
+        delta_seconds: Some(delta),
+        settle_deadline_timestamp: boundary.checked_add(max_delay),
+        next_boundary_timestamp: next_boundary,
+        seconds_to_next_boundary: next_boundary.map(|n| n.saturating_sub(now)),
+    })
+}
+
+async fn build_status<P: Provider>(
+    provider: &P,
+    engine: Address,
+    target_cardinality: u16,
+) -> Result<StatusReport> {
+    let chain_id = provider
+        .get_chain_id()
+        .await
+        .context("get_chain_id failed")?;
+    let block = provider
+        .get_block_by_number(BlockNumberOrTag::Latest)
+        .await
+        .context("get_block_by_number failed")?
+        .ok_or_else(|| anyhow!("latest block not found"))?;
+    let block_number = block.header.number;
+    let block_timestamp = block.header.timestamp;
+
+    let snap = read_engine(provider, engine).await?;
+    let slot = read_slot0(provider, snap.pool).await?;
+    let reservoir = read_erc20_balance(provider, snap.wbnb, engine).await?;
+    let epoch = evaluate_epoch(
+        block_timestamp,
+        snap.start_time,
+        snap.epoch_duration,
+        snap.max_settle_delay,
+        snap.last_finalized_epoch,
+    )?;
+
+    let planned_spend = reservoir.saturating_mul(snap.spend_bps as u128) / BPS;
+    let planned_spend = planned_spend.min(snap.max_spend_per_epoch);
+    let spend_after_fee = planned_spend.saturating_mul(BPS - POOL_FEE_BPS) / BPS;
+    let below_min_spend = planned_spend < snap.min_spend;
+
+    let mut twap = TwapReport {
+        oracle_ready: false,
+        mean_tick: None,
+        tsea_tick: None,
+        breaker_would_skip: None,
+        error: None,
+    };
+    let mut quote_tsea_out: Option<u128> = None;
+
+    if let (Some(delta), Some(_)) = (epoch.delta_seconds, epoch.epoch) {
+        if delta <= snap.max_settle_delay {
+            let seconds_ago_old = delta.checked_add(snap.twap_window);
+            match seconds_ago_old {
+                Some(old) if old <= u64::from(u32::MAX) && snap.twap_window > 0 => {
+                    let seconds_agos = vec![old as u32, delta as u32];
+                    match eth_call(
+                        provider,
+                        snap.pool,
+                        observeCall {
+                            secondsAgos: seconds_agos,
+                        }
+                        .abi_encode(),
+                    )
+                    .await
+                    {
+                        Ok(raw) => match observeCall::abi_decode_returns(&raw) {
+                            Ok(r) if r.tickCumulatives.len() == 2 => {
+                                let (Some(older), Some(newer)) =
+                                    (r.tickCumulatives.get(0), r.tickCumulatives.get(1))
+                                else {
+                                    unreachable!()
+                                };
+                                match (i256_to_i128(*older), i256_to_i128(*newer)) {
+                                    (Ok(older), Ok(newer)) => match newer.checked_sub(older) {
+                                        Some(delta_cum) => {
+                                            match mean_tick(delta_cum, snap.twap_window) {
+                                                Ok(mean) => {
+                                                    let tsea_tick = if snap.token_is_token0 {
+                                                        i128::from(mean)
+                                                    } else {
+                                                        -i128::from(mean)
+                                                    };
+                                                    twap.mean_tick = Some(i64::from(mean));
+                                                    twap.tsea_tick = Some(tsea_tick as i64);
+                                                    twap.breaker_would_skip = Some(
+                                                        snap.last_twap_set
+                                                            && tsea_tick
+                                                                - i128::from(snap.last_tsea_tick)
+                                                                > i128::from(
+                                                                    snap.max_twap_rise_ticks,
+                                                                ),
+                                                    );
+                                                    if let Ok(out) = tide_engine_quote(
+                                                        mean,
+                                                        planned_spend,
+                                                        snap.token_is_token0,
+                                                        snap.max_buy_per_epoch,
+                                                    ) {
+                                                        quote_tsea_out = Some(out);
+                                                    }
+                                                    twap.oracle_ready = true;
+                                                }
+                                                Err(e) => twap.error = Some(e),
+                                            }
+                                        }
+                                        None => {
+                                            twap.error = Some("tick cumulative overflow".into())
+                                        }
+                                    },
+                                    (Err(e), _) | (_, Err(e)) => twap.error = Some(short_err(&e)),
+                                }
+                            }
+                            Ok(_) => twap.error = Some("unexpected observe() return length".into()),
+                            Err(e) => twap.error = Some(format!("decode observe: {e}")),
+                        },
+                        Err(e) => twap.error = Some(short_err(&e)),
+                    }
+                }
+                _ => twap.error = Some("delta + twapWindow does not fit uint32".into()),
+            }
+        }
+    }
+
+    let desired = quote_tsea_out;
+    let recommended_action =
+        if epoch.phase == "window_open" && !below_min_spend && twap.oracle_ready {
+            "settle"
+        } else if slot.observation_cardinality_next < target_cardinality {
+            "grow_oracle"
+        } else {
+            "wait"
+        };
+
+    Ok(StatusReport {
+        chain_id,
+        block_number,
+        block_timestamp,
+        engine: engine.to_string(),
+        pool: snap.pool.to_string(),
+        wbnb: snap.wbnb.to_string(),
+        params: EngineParamsReport {
+            start_time: snap.start_time,
+            epoch_duration: snap.epoch_duration,
+            twap_window: snap.twap_window,
+            max_settle_delay: snap.max_settle_delay,
+            min_spend_wei: snap.min_spend.to_string(),
+            spend_bps: snap.spend_bps,
+            max_spend_per_epoch_wei: snap.max_spend_per_epoch.to_string(),
+            max_buy_per_epoch_wei: snap.max_buy_per_epoch.to_string(),
+            max_twap_rise_ticks: snap.max_twap_rise_ticks,
+            token_is_token0: snap.token_is_token0,
+        },
+        state: EngineStateReport {
+            last_finalized_epoch: snap.last_finalized_epoch,
+            last_twap_set: snap.last_twap_set,
+            last_tsea_tick: snap.last_tsea_tick,
+            reservoir_wbnb_wei: reservoir.to_string(),
+        },
+        epoch,
+        spend: SpendReport {
+            planned_spend_wei: planned_spend.to_string(),
+            spend_after_fee_wei: spend_after_fee.to_string(),
+            below_min_spend,
+            quote_tsea_out_wei: quote_tsea_out.map(|v| v.to_string()),
+            desired_tsea_out_wei: desired.map(|v| v.to_string()),
+        },
+        oracle: OracleReport {
+            observation_index: slot.observation_index,
+            observation_cardinality: slot.observation_cardinality,
+            observation_cardinality_next: slot.observation_cardinality_next,
+            target_cardinality,
+            below_target: slot.observation_cardinality_next < target_cardinality,
+            sqrt_price_x96: slot.sqrt_price_x96,
+            tick: slot.tick,
+        },
+        twap,
+        recommended_action: recommended_action.into(),
+    })
+}
+
+fn load_signer() -> Result<PrivateKeySigner> {
+    let raw = std::env::var(KEY_ENV)
+        .with_context(|| format!("{KEY_ENV} is not set; export it or use --dry-run"))?;
+    raw.trim()
+        .parse::<PrivateKeySigner>()
+        .with_context(|| format!("{KEY_ENV} is not a valid private key"))
+}
+
+async fn gas_price_with_buffer<P: Provider>(provider: &P) -> Result<u128> {
+    let gas_price = provider
+        .get_gas_price()
+        .await
+        .context("get_gas_price failed")?;
+    Ok(gas_price.saturating_mul(12) / 10)
+}
+
+async fn send_and_wait<P: Provider>(provider: &P, tx: TransactionRequest) -> Result<TxOutcome> {
+    let pending = provider
+        .send_transaction(tx)
+        .await
+        .context("send_transaction failed")?;
+    let receipt = pending
+        .get_receipt()
+        .await
+        .context("waiting for receipt failed")?;
+    let gas_used = receipt
+        .gas_used
+        .to_string()
+        .parse::<u128>()
+        .unwrap_or_default();
+    Ok(TxOutcome {
+        tx_hash: format!("{:#x}", receipt.transaction_hash),
+        block_number: receipt.block_number,
+        gas_used,
+        success: receipt.status(),
+    })
+}
+
+fn settle_tx(engine: Address, from: Option<Address>) -> TransactionRequest {
+    let mut tx = TransactionRequest::default()
+        .with_to(engine)
+        .with_input(settleEpochCall {}.abi_encode());
+    if let Some(from) = from {
+        tx = tx.with_from(from);
+    }
+    tx
+}
+
+async fn try_settle<P: Provider>(
+    provider: &P,
+    engine: Address,
+    target_cardinality: u16,
+    dry_run: bool,
+    from: Option<Address>,
+) -> Result<SettleOutcome> {
+    let report = build_status(provider, engine, target_cardinality).await?;
+    if report.epoch.phase != "window_open" {
+        return Ok(SettleOutcome {
+            action: "skip".into(),
+            reason: Some(report.epoch.phase),
+            tx_hash: None,
+            block_number: None,
+            gas_used: None,
+            gas_estimate: None,
+            error: None,
+        });
+    }
+    if report.spend.below_min_spend {
+        return Ok(SettleOutcome {
+            action: "skip".into(),
+            reason: Some("below_min_spend".into()),
+            tx_hash: None,
+            block_number: None,
+            gas_used: None,
+            gas_estimate: None,
+            error: None,
+        });
+    }
+    if !report.twap.oracle_ready {
+        return Ok(SettleOutcome {
+            action: "skip".into(),
+            reason: Some("oracle_not_ready".into()),
+            tx_hash: None,
+            block_number: None,
+            gas_used: None,
+            gas_estimate: None,
+            error: report.twap.error,
+        });
+    }
+
+    let mut tx = settle_tx(engine, from);
+    if let Err(err) = provider.call(&tx).await {
+        return Ok(SettleOutcome {
+            action: "simulation_failed".into(),
+            reason: Some("settleEpoch reverted in eth_call".into()),
+            tx_hash: None,
+            block_number: None,
+            gas_used: None,
+            gas_estimate: None,
+            error: Some(short_err(&anyhow::Error::new(err))),
+        });
+    }
+
+    let estimate = match provider.estimate_gas(&tx).await {
+        Ok(g) => g,
+        Err(err) => {
+            return Ok(SettleOutcome {
+                action: "estimate_failed".into(),
+                reason: Some("estimate_gas failed".into()),
+                tx_hash: None,
+                block_number: None,
+                gas_used: None,
+                gas_estimate: None,
+                error: Some(short_err(&anyhow::Error::new(err))),
+            });
+        }
+    };
+    if estimate > 30_000_000 {
+        return Ok(SettleOutcome {
+            action: "estimate_too_high".into(),
+            reason: Some(format!("estimate_gas returned {estimate}")),
+            tx_hash: None,
+            block_number: None,
+            gas_used: None,
+            gas_estimate: Some(estimate),
+            error: None,
+        });
+    }
+
+    if dry_run {
+        return Ok(SettleOutcome {
+            action: "would_settle".into(),
+            reason: None,
+            tx_hash: None,
+            block_number: None,
+            gas_used: None,
+            gas_estimate: Some(estimate),
+            error: None,
+        });
+    }
+
+    let gas_price = gas_price_with_buffer(provider).await?;
+    let chain_id = provider
+        .get_chain_id()
+        .await
+        .context("get_chain_id failed")?;
+    tx = tx
+        .with_gas_limit(estimate + estimate / 5)
+        .with_gas_price(gas_price)
+        .with_chain_id(chain_id);
+    let outcome = send_and_wait(provider, tx).await?;
+    Ok(SettleOutcome {
+        action: if outcome.success {
+            "settled"
+        } else {
+            "reverted"
+        }
+        .into(),
+        reason: None,
+        tx_hash: Some(outcome.tx_hash),
+        block_number: outcome.block_number,
+        gas_used: Some(outcome.gas_used.to_string()),
+        gas_estimate: Some(estimate),
+        error: None,
+    })
+}
+
+fn grow_tx(pool: Address, next_cardinality: u16, from: Option<Address>) -> TransactionRequest {
+    let mut tx = TransactionRequest::default().with_to(pool).with_input(
+        increaseObservationCardinalityNextCall {
+            observationCardinalityNext: next_cardinality,
+        }
+        .abi_encode(),
+    );
+    if let Some(from) = from {
+        tx = tx.with_from(from);
+    }
+    tx
+}
+
+/// Estimate gas for a chunk, shrinking the chunk until the buffered gas limit fits `max_gas`.
+/// Returns (chunk_size, gas_estimate, next_cardinality).
+async fn estimate_grow_chunk<P: Provider>(
+    provider: &P,
+    pool: Address,
+    current_next: u16,
+    target: u16,
+    chunk: u16,
+    max_gas: u64,
+    from: Option<Address>,
+) -> Result<(u16, u64, u16)> {
+    if chunk == 0 {
+        bail!("chunk must be >= 1");
+    }
+    let remaining = target.saturating_sub(current_next);
+    if remaining == 0 {
+        bail!("already at target");
+    }
+    let mut c = chunk.min(remaining);
+    loop {
+        let desired = current_next
+            .checked_add(c)
+            .ok_or_else(|| anyhow!("cardinality overflow"))?;
+        let tx = grow_tx(pool, desired, from);
+        match provider.estimate_gas(&tx).await {
+            Ok(est) => {
+                let limit = est + est / 5;
+                if limit <= max_gas {
+                    return Ok((c, est, desired));
+                }
+                if c == 1 {
+                    bail!("gas estimate {est} for one slot exceeds max_gas {max_gas}");
+                }
+                c = (c / 2).max(1);
+            }
+            Err(err) => {
+                if c == 1 {
+                    return Err(anyhow::Error::new(err))
+                        .context("estimate_gas failed even for a one-slot chunk");
+                }
+                c = (c / 2).max(1);
+            }
+        }
+    }
+}
+
+async fn grow_oracle_to_target<P: Provider>(
+    provider: &P,
+    pool: Address,
+    target: u16,
+    chunk: u16,
+    max_gas: u64,
+    max_chunks: u32,
+    dry_run: bool,
+    from: Option<Address>,
+) -> Result<()> {
+    let slot = read_slot0(provider, pool).await?;
+    let start_next = slot.observation_cardinality_next;
+    if start_next >= target {
+        println!(
+            "{}",
+            serde_json::json!({
+                "action": "already_at_target",
+                "pool": pool.to_string(),
+                "observation_cardinality_next": start_next,
+                "target_cardinality": target,
+            })
+        );
+        return Ok(());
+    }
+
+    if dry_run {
+        let (c, est, desired) =
+            estimate_grow_chunk(provider, pool, start_next, target, chunk, max_gas, from).await?;
+        let remaining = u64::from(target - start_next);
+        let chunks = remaining.div_ceil(u64::from(c));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "action": "dry_run",
+                "pool": pool.to_string(),
+                "current_cardinality_next": start_next,
+                "target_cardinality": target,
+                "chunk_slots": c,
+                "chunks_planned": chunks,
+                "first_next_cardinality": desired,
+                "gas_estimate_per_chunk": est,
+                "buffered_gas_limit_per_chunk": est + est / 5,
+                "max_gas_per_tx": max_gas,
+                "total_gas_estimate": (est as u128) * (chunks as u128),
+            }))?
+        );
+        return Ok(());
+    }
+
+    let mut current = start_next;
+    let mut sent: u32 = 0;
+    let mut total_gas_used: u128 = 0;
+    while current < target && sent < max_chunks {
+        let (c, est, desired) =
+            estimate_grow_chunk(provider, pool, current, target, chunk, max_gas, from).await?;
+        let gas_price = gas_price_with_buffer(provider).await?;
+        let chain_id = provider
+            .get_chain_id()
+            .await
+            .context("get_chain_id failed")?;
+        let tx = grow_tx(pool, desired, from)
+            .with_gas_limit(est + est / 5)
+            .with_gas_price(gas_price)
+            .with_chain_id(chain_id);
+        let outcome = send_and_wait(provider, tx).await?;
+        sent += 1;
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "grow_chunk",
+                "chunk_index": sent,
+                "from_cardinality_next": current,
+                "to_cardinality_next": desired,
+                "gas_estimate": est,
+                "tx_hash": outcome.tx_hash,
+                "block_number": outcome.block_number,
+                "gas_used": outcome.gas_used.to_string(),
+                "success": outcome.success,
+            })
+        );
+        if !outcome.success {
+            bail!(
+                "increaseObservationCardinalityNext reverted: {}",
+                outcome.tx_hash
+            );
+        }
+        total_gas_used = total_gas_used.saturating_add(outcome.gas_used);
+        current = desired;
+    }
+
+    let slot_after = read_slot0(provider, pool).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "action": if slot_after.observation_cardinality_next >= target { "done" } else { "partial" },
+            "pool": pool.to_string(),
+            "start_cardinality_next": start_next,
+            "final_cardinality_next": slot_after.observation_cardinality_next,
+            "target_cardinality": target,
+            "chunks_sent": sent,
+            "total_gas_used": total_gas_used.to_string(),
+        }))?
+    );
+    Ok(())
+}
+
+async fn resolve_pool<P: Provider>(provider: &P, cli: &Cli) -> Result<Address> {
+    if let Some(pool) = cli.pool {
+        return Ok(pool);
+    }
+    let engine = cli.engine.ok_or_else(|| {
+        anyhow!("provide --engine (or --pool for grow-oracle), or set TIDESEAL_ENGINE")
+    })?;
+    Ok(read_no_arg!(provider, engine, poolCall))
+}
+
+async fn resolve_engine(cli: &Cli) -> Result<Address> {
+    cli.engine
+        .ok_or_else(|| anyhow!("provide --engine or set TIDESEAL_ENGINE"))
+}
+
+async fn cmd_status(cli: &Cli, target_cardinality: u16) -> Result<()> {
+    let provider =
+        ProviderBuilder::new().connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
+    let engine = resolve_engine(cli).await?;
+    let report = build_status(&provider, engine, target_cardinality).await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+async fn cmd_grow_oracle(cli: &Cli, args: &GrowArgs) -> Result<()> {
+    if args.target_cardinality == 0 {
+        bail!("--target-cardinality must be >= 1");
+    }
+    if args.chunk == 0 {
+        bail!("--chunk must be >= 1");
+    }
+    if args.dry_run {
+        let provider =
+            ProviderBuilder::new().connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
+        let pool = resolve_pool(&provider, cli).await?;
+        grow_oracle_to_target(
+            &provider,
+            pool,
+            args.target_cardinality,
+            args.chunk,
+            args.max_gas,
+            args.max_chunks,
+            true,
+            None,
+        )
+        .await
+    } else {
+        let signer = load_signer()?;
+        let from = signer.address();
+        let provider = ProviderBuilder::new()
+            .wallet(signer)
+            .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
+        let pool = resolve_pool(&provider, cli).await?;
+        grow_oracle_to_target(
+            &provider,
+            pool,
+            args.target_cardinality,
+            args.chunk,
+            args.max_gas,
+            args.max_chunks,
+            false,
+            Some(from),
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GrowArgs {
+    target_cardinality: u16,
+    chunk: u16,
+    max_gas: u64,
+    max_chunks: u32,
+    dry_run: bool,
+}
+
+async fn cmd_settle(cli: &Cli, dry_run: bool) -> Result<()> {
+    let engine = resolve_engine(cli).await?;
+    let outcome = if dry_run {
+        let provider =
+            ProviderBuilder::new().connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
+        try_settle(&provider, engine, 16_000, true, None).await?
+    } else {
+        let signer = load_signer()?;
+        let from = signer.address();
+        let provider = ProviderBuilder::new()
+            .wallet(signer)
+            .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
+        try_settle(&provider, engine, 16_000, false, Some(from)).await?
+    };
+    println!("{}", serde_json::to_string_pretty(&outcome)?);
+    if outcome.action == "reverted" {
+        bail!(
+            "settleEpoch transaction reverted: {}",
+            outcome.tx_hash.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<()> {
+    let engine = resolve_engine(cli).await?;
+    if args.target_cardinality == 0 || args.chunk == 0 {
+        bail!("target cardinality and chunk must be >= 1");
+    }
+    let signer = load_signer()?;
+    let from = signer.address();
+    let provider = ProviderBuilder::new()
+        .wallet(signer)
+        .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
+    let log_target = |v: &StatusReport| -> Result<()> {
+        println!("{}", serde_json::to_string(v)?);
+        Ok(())
+    };
+
+    loop {
+        let report = build_status(&provider, engine, args.target_cardinality).await?;
+        log_target(&report)?;
+        let pool: Address = report
+            .pool
+            .parse()
+            .context("invalid pool address in report")?;
+
+        if report.epoch.phase == "window_open"
+            && !report.spend.below_min_spend
+            && report.twap.oracle_ready
+        {
+            let outcome = try_settle(
+                &provider,
+                engine,
+                args.target_cardinality,
+                false,
+                Some(from),
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&outcome)?);
+            if outcome.action == "settled" || outcome.action == "reverted" {
+                if args.once {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(args.poll_seconds.max(1))).await;
+                continue;
+            }
+        }
+
+        if !args.no_oracle && report.oracle.below_target {
+            let (_c, est, desired) = estimate_grow_chunk(
+                &provider,
+                pool,
+                report.oracle.observation_cardinality_next,
+                args.target_cardinality,
+                args.chunk,
+                args.max_gas,
+                Some(from),
+            )
+            .await?;
+            let gas_price = gas_price_with_buffer(&provider).await?;
+            let chain_id = provider
+                .get_chain_id()
+                .await
+                .context("get_chain_id failed")?;
+            let tx = grow_tx(pool, desired, Some(from))
+                .with_gas_limit(est + est / 5)
+                .with_gas_price(gas_price)
+                .with_chain_id(chain_id);
+            let outcome = send_and_wait(&provider, tx).await?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "grow_chunk",
+                    "from_cardinality_next": report.oracle.observation_cardinality_next,
+                    "to_cardinality_next": desired,
+                    "gas_estimate": est,
+                    "tx_hash": outcome.tx_hash,
+                    "block_number": outcome.block_number,
+                    "gas_used": outcome.gas_used.to_string(),
+                    "success": outcome.success,
+                })
+            );
+            if !outcome.success {
+                bail!(
+                    "increaseObservationCardinalityNext reverted: {}",
+                    outcome.tx_hash
+                );
+            }
+        }
+
+        if args.once {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(args.poll_seconds.max(1))).await;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct RunArgs {
+    target_cardinality: u16,
+    chunk: u16,
+    max_gas: u64,
+    poll_seconds: u64,
+    once: bool,
+    no_oracle: bool,
+}
+
+async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match &cli.command {
+        Commands::Status { target_cardinality } => cmd_status(&cli, *target_cardinality).await,
+        Commands::GrowOracle {
+            target_cardinality,
+            chunk,
+            max_gas,
+            max_chunks,
+            dry_run,
+        } => {
+            cmd_grow_oracle(
+                &cli,
+                &GrowArgs {
+                    target_cardinality: *target_cardinality,
+                    chunk: *chunk,
+                    max_gas: *max_gas,
+                    max_chunks: *max_chunks,
+                    dry_run: *dry_run,
+                },
+            )
+            .await
+        }
+        Commands::Settle { dry_run } => cmd_settle(&cli, *dry_run).await,
+        Commands::Run {
+            target_cardinality,
+            chunk,
+            max_gas,
+            poll_seconds,
+            once,
+            no_oracle,
+        } => {
+            cmd_run(
+                &cli,
+                &RunArgs {
+                    target_cardinality: *target_cardinality,
+                    chunk: *chunk,
+                    max_gas: *max_gas,
+                    poll_seconds: *poll_seconds,
+                    once: *once,
+                    no_oracle: *no_oracle,
+                },
+            )
+            .await
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_phases() {
+        let start = 1_000_000u64;
+        let week = 7 * 24 * 60 * 60u64;
+        let delay = 1_800u64;
+
+        let early = evaluate_epoch(start + week - 1, start, week, delay, 0).unwrap();
+        assert_eq!(early.phase, "too_early");
+        assert_eq!(early.seconds_to_next_boundary, Some(1));
+
+        let open = evaluate_epoch(start + week + 10, start, week, delay, 0).unwrap();
+        assert_eq!(open.phase, "window_open");
+        assert_eq!(open.epoch, Some(1));
+        assert_eq!(open.delta_seconds, Some(10));
+        assert_eq!(open.next_boundary_timestamp, Some(start + 2 * week));
+
+        let finalized = evaluate_epoch(start + week + 10, start, week, delay, 1).unwrap();
+        assert_eq!(finalized.phase, "nothing_to_settle");
+
+        let expired = evaluate_epoch(start + week + delay + 1, start, week, delay, 0).unwrap();
+        assert_eq!(expired.phase, "expired");
+        assert_eq!(expired.epoch, Some(1));
+    }
+
+    #[test]
+    fn epoch_second_boundary_jumps_to_latest() {
+        let start = 1_000u64;
+        let week = 100u64;
+        // After three full epochs with nothing finalized, only the latest boundary is settleable.
+        let e = evaluate_epoch(start + 3 * week + 5, start, week, 10, 0).unwrap();
+        assert_eq!(e.phase, "window_open");
+        assert_eq!(e.epoch, Some(3));
+        assert_eq!(e.boundary_timestamp, Some(start + 3 * week));
+    }
+}
