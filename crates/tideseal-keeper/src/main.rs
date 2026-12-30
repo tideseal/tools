@@ -48,6 +48,7 @@ sol! {
     function spendBps() external view returns (uint256);
     function maxSpendPerEpoch() external view returns (uint256);
     function maxBuyPerEpoch() external view returns (uint256);
+    function maxSlippageBps() external view returns (uint256);
     function maxTwapRiseTicks() external view returns (int256);
     function tokenIsToken0() external view returns (bool);
     function lastFinalizedEpoch() external view returns (uint256);
@@ -148,6 +149,7 @@ struct EngineSnapshot {
     spend_bps: u64,
     max_spend_per_epoch: u128,
     max_buy_per_epoch: u128,
+    max_slippage_bps: u64,
     max_twap_rise_ticks: i64,
     token_is_token0: bool,
     last_finalized_epoch: u64,
@@ -165,6 +167,7 @@ struct EngineParamsReport {
     spend_bps: u64,
     max_spend_per_epoch_wei: String,
     max_buy_per_epoch_wei: String,
+    max_slippage_bps: u64,
     max_twap_rise_ticks: i64,
     token_is_token0: bool,
 }
@@ -193,6 +196,7 @@ struct EpochInfo {
 struct SpendReport {
     planned_spend_wei: String,
     spend_after_fee_wei: String,
+    effective_in_wei: String,
     below_min_spend: bool,
     quote_tsea_out_wei: Option<String>,
     desired_tsea_out_wei: Option<String>,
@@ -324,6 +328,7 @@ async fn read_engine<P: Provider>(provider: &P, engine: Address) -> Result<Engin
     let spend_bps = as_u64(read_no_arg!(provider, engine, spendBpsCall))?;
     let max_spend_per_epoch = as_u128(read_no_arg!(provider, engine, maxSpendPerEpochCall))?;
     let max_buy_per_epoch = as_u128(read_no_arg!(provider, engine, maxBuyPerEpochCall))?;
+    let max_slippage_bps = as_u64(read_no_arg!(provider, engine, maxSlippageBpsCall))?;
     let max_twap_rise_ticks = i256_to_i64(read_no_arg!(provider, engine, maxTwapRiseTicksCall))?;
     let token_is_token0 = read_no_arg!(provider, engine, tokenIsToken0Call);
     let last_finalized_epoch = as_u64(read_no_arg!(provider, engine, lastFinalizedEpochCall))?;
@@ -343,6 +348,7 @@ async fn read_engine<P: Provider>(provider: &P, engine: Address) -> Result<Engin
         spend_bps,
         max_spend_per_epoch,
         max_buy_per_epoch,
+        max_slippage_bps,
         max_twap_rise_ticks,
         token_is_token0,
         last_finalized_epoch,
@@ -447,6 +453,8 @@ async fn build_status<P: Provider>(
     let planned_spend = reservoir.saturating_mul(snap.spend_bps as u128) / BPS;
     let planned_spend = planned_spend.min(snap.max_spend_per_epoch);
     let spend_after_fee = planned_spend.saturating_mul(BPS - POOL_FEE_BPS) / BPS;
+    let effective_in =
+        spend_after_fee.saturating_mul(BPS.saturating_sub(u128::from(snap.max_slippage_bps))) / BPS;
     let below_min_spend = planned_spend < snap.min_spend;
 
     let mut twap = TwapReport {
@@ -506,6 +514,7 @@ async fn build_status<P: Provider>(
                                                         planned_spend,
                                                         snap.token_is_token0,
                                                         snap.max_buy_per_epoch,
+                                                        u128::from(snap.max_slippage_bps),
                                                     ) {
                                                         quote_tsea_out = Some(out);
                                                     }
@@ -558,6 +567,7 @@ async fn build_status<P: Provider>(
             spend_bps: snap.spend_bps,
             max_spend_per_epoch_wei: snap.max_spend_per_epoch.to_string(),
             max_buy_per_epoch_wei: snap.max_buy_per_epoch.to_string(),
+            max_slippage_bps: snap.max_slippage_bps,
             max_twap_rise_ticks: snap.max_twap_rise_ticks,
             token_is_token0: snap.token_is_token0,
         },
@@ -571,6 +581,7 @@ async fn build_status<P: Provider>(
         spend: SpendReport {
             planned_spend_wei: planned_spend.to_string(),
             spend_after_fee_wei: spend_after_fee.to_string(),
+            effective_in_wei: effective_in.to_string(),
             below_min_spend,
             quote_tsea_out_wei: quote_tsea_out.map(|v| v.to_string()),
             desired_tsea_out_wei: desired.map(|v| v.to_string()),

@@ -62,18 +62,19 @@ Keeper notes:
   "tick_upper": -75150,
   "expected_tick": -137300,
   "sqrt_price_x96": "82717428958085900124796475",
-  "strike_per_token_wei": "1091703056768"
+  "strike_per_token_wei": "1090021054599",
+  "effective_fdv_start_usd": 499229.64,
+  "effective_fdv_end_usd": 249635084.13
 }
 ```
 
-For TSEA = token1 the same inputs produce `tick_lower = 75100`, `tick_upper = 137250`, `expected_tick = 137250`.
+For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 137300`, `expected_tick = 137300`, `sqrt_price_x96 = 75886083676118338423872741223471`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price.
 
-## Planned Rust crates (next)
+## Other crates (next)
 
-- `tideseal-keeper` — RPC automation with `alloy`: watch the epoch boundary, call `settleEpoch()` (keeper), grow `observationCardinalityNext` in safe chunks, and emit Tide Report JSON.
 - `tideseal-report` — indexer/reporter for the static dashboard (Cloudflare Pages).
 - Future: ZK/PQC off-chain provers (SP1/RISC Zero, SLH-DSA signer) for the PQ roadmap only — no PQ claims for the token.
 
 ## License
 
-MIT — see `LICENSE`. Ported TickMath constants originate from Uniswap v3-core (GPL-2.0-or-later); see `crates/tideseal-core/src/lib.rs`.
+MIT — see `LICENSE`. The TickMath port in `tideseal-core` (algorithm and constants) originates from Uniswap v3-core, which is GPL-2.0-or-later; keep that attribution/notice when redistributing the port, or replace it with an independently licensed implementation. Legal characterization of the Rust port is noted as open in the HQ spec-to-code review (D-09).

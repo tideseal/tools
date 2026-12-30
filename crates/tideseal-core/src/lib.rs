@@ -3,8 +3,11 @@
 //! Mirrors the on-chain Solidity logic so deployment parameters and founder-pool
 //! numbers can be generated and checked offline without trusting floating point
 //! where integer math matters:
-//! - [`tick_to_sqrt_x96`]: exact port of Uniswap v3-core `TickMath.getSqrtRatioAtTick`
-//!   (constants/method from Uniswap v3-core, GPL-2.0-or-later; this port is MIT).
+//! - [`tick_to_sqrt_x96`]: exact port of Uniswap v3-core `TickMath.getSqrtRatioAtTick`.
+//!   The algorithm and constants come from Uniswap v3-core (GPL-2.0-or-later); keep that
+//!   attribution/notice if you redistribute the port, or replace it with an independently
+//!   licensed implementation. Legal characterization of this Rust port is tracked in the HQ
+//!   spec-to-code review (D-09); the rest of the crate is plain MIT math.
 //! - [`bootstrap_params`]: tick range, initial `sqrtPriceX96` and redeem strike price
 //!   from FDV targets and a BNB/USD snapshot.
 //! - [`month_index`], [`redeem_quota`], [`redeem_cost`], [`redeem_entitlement`],
@@ -127,33 +130,57 @@ pub fn quote_at_tick(tick: i32, base_amount: u128, base_is_token0: bool) -> Resu
 }
 
 /// TSEA output quoted by Tide Engine for a WBNB `spend` at `mean_tick`, after deducting the
-/// 0.25% pool fee and applying the hard `max_buy` cap. `token_is_token0` tells whether TSEA
+/// 0.25% pool fee, holding back `max_slippage_bps` for price impact (the v1.3 `effectiveIn`
+/// headroom), and applying the hard `max_buy` cap. `token_is_token0` tells whether TSEA
 /// sorts before WBNB (BurnEngine `tokenIsToken0`).
 pub fn tide_engine_quote(
     mean_tick: i32,
     spend: u128,
     token_is_token0: bool,
     max_buy: u128,
+    max_slippage_bps: u128,
 ) -> Result<u128, String> {
+    if max_slippage_bps > BPS {
+        return Err("max_slippage_bps > BPS".into());
+    }
     let spend_after_fee = spend
         .checked_mul(BPS - POOL_FEE_BPS)
         .ok_or_else(|| "spend overflow".to_string())?
         / BPS;
+    let effective_in = spend_after_fee
+        .checked_mul(BPS - max_slippage_bps)
+        .ok_or_else(|| "effective input overflow".to_string())?
+        / BPS;
     // WBNB is token0 exactly when TSEA is token1.
-    let quote = quote_at_tick(mean_tick, spend_after_fee, !token_is_token0)?;
+    let quote = quote_at_tick(mean_tick, effective_in, !token_is_token0)?;
     Ok(quote.min(max_buy))
 }
 
 /// Floor `log_1.0001(price)` then floor to a multiple of `spacing`.
 pub fn align_tick(price: f64, spacing: i64) -> Result<i32, String> {
+    align_tick_impl(price, spacing, false)
+}
+
+/// Ceil `log_1.0001(price)` then ceil to a multiple of `spacing`.
+pub fn align_tick_ceil(price: f64, spacing: i64) -> Result<i32, String> {
+    align_tick_impl(price, spacing, true)
+}
+
+fn align_tick_impl(price: f64, spacing: i64, ceil: bool) -> Result<i32, String> {
     if !(price.is_finite() && price > 0.0) {
         return Err(format!("invalid price: {price}"));
     }
     if spacing <= 0 {
         return Err("tick spacing must be > 0".into());
     }
-    let raw = (price.ln() / 1.0001_f64.ln()).floor() as i64;
-    let aligned = raw.div_euclid(spacing) * spacing;
+    let raw_f = price.ln() / 1.0001_f64.ln();
+    let aligned = if ceil {
+        let raw = raw_f.ceil() as i64;
+        ((raw + spacing - 1).div_euclid(spacing)) * spacing
+    } else {
+        let raw = raw_f.floor() as i64;
+        raw.div_euclid(spacing) * spacing
+    };
     if aligned < -(MAX_TICK as i64) || aligned > MAX_TICK as i64 {
         return Err(format!("aligned tick out of range: {aligned}"));
     }
@@ -172,15 +199,22 @@ pub struct BootstrapParams {
     pub tick_upper: i32,
     pub expected_tick: i32,
     pub sqrt_price_x96: String,
+    /// Effective strike in BNB wei per 1 whole TSEA at `expected_tick` (exact integer quote).
     pub strike_per_token_wei: String,
     pub start_price_usd: f64,
     pub start_price_wbnb: f64,
+    /// Actual initial FDV after tick alignment (≤ target; token1 is ceil-aligned so it cannot exceed target).
+    pub effective_fdv_start_usd: f64,
+    /// Actual upper-bound FDV after tick alignment (≤ target for both token orientations).
+    pub effective_fdv_end_usd: f64,
 }
 
 /// Generate Bootstrap deployment parameters.
 ///
 /// `token_is_token0` must match the on-chain address ordering (TSEA address < WBNB address).
 /// For TSEA = token0 the single-sided position starts at `tick_lower`; for TSEA = token1 it starts at `tick_upper`.
+/// Both orientations round FDV **down** (≤ target): token0 floors the WBNB-per-TSEA tick, token1 ceils the
+/// inverted TSEA-per-WBNB tick. `strike_per_token_wei` is derived from the effective launch tick, not the target.
 pub fn bootstrap_params(
     fdv_start_usd: f64,
     fdv_end_usd: f64,
@@ -206,8 +240,9 @@ pub fn bootstrap_params(
         let upper = align_tick(end_price_wbnb, tick_spacing)?;
         (lower, upper, lower)
     } else {
-        let upper = align_tick(1.0 / start_price_wbnb, tick_spacing)?;
-        let lower = align_tick(1.0 / end_price_wbnb, tick_spacing)?;
+        // For TSEA = token1 the pool price is TSEA per WBNB, so rounding FDV down means ceiling the tick.
+        let upper = align_tick_ceil(1.0 / start_price_wbnb, tick_spacing)?;
+        let lower = align_tick_ceil(1.0 / end_price_wbnb, tick_spacing)?;
         (lower, upper, upper)
     };
     if tick_upper <= tick_lower {
@@ -215,10 +250,21 @@ pub fn bootstrap_params(
     }
 
     let sqrt = tick_to_sqrt_x96(expected_tick)?;
-    let strike_wei = (start_price_wbnb * WAD as f64).floor();
-    if !strike_wei.is_finite() || strike_wei <= 0.0 || strike_wei > u128::MAX as f64 {
-        return Err("strike price out of range".into());
-    }
+    // Base = 1 TSEA; quote = WBNB. If TSEA is token0 then base is token0.
+    let strike_wei = quote_at_tick(expected_tick, WAD, token_is_token0)?;
+
+    let end_price_wbnb_effective = if token_is_token0 {
+        let t = tick_upper;
+        // price = token1/token0 = WBNB per TSEA = 1.0001^tick
+        (1.0001_f64).powi(t)
+    } else {
+        let t = tick_lower;
+        // price = token1/token0 = TSEA per WBNB; WBNB per TSEA = 1 / 1.0001^tick
+        (1.0001_f64).powi(-t)
+    };
+    let effective_start_price_wbnb = strike_wei as f64 / WAD as f64;
+    let effective_fdv_start_usd = effective_start_price_wbnb * bnb_usd * supply_tokens;
+    let effective_fdv_end_usd = end_price_wbnb_effective * bnb_usd * supply_tokens;
 
     Ok(BootstrapParams {
         fdv_start_usd,
@@ -231,9 +277,11 @@ pub fn bootstrap_params(
         tick_upper,
         expected_tick,
         sqrt_price_x96: sqrt.to_string(),
-        strike_per_token_wei: format!("{:.0}", strike_wei),
+        strike_per_token_wei: strike_wei.to_string(),
         start_price_usd,
         start_price_wbnb,
+        effective_fdv_start_usd,
+        effective_fdv_end_usd,
     })
 }
 
@@ -447,17 +495,40 @@ mod tests {
         assert_eq!(p.tick_upper, -75150);
         assert_eq!(p.expected_tick, -137300);
         assert_eq!(p.sqrt_price_x96, "82717428958085900124796475");
-        assert_eq!(p.strike_per_token_wei, "1091703056768");
+        // Effective tick -137300 gives FDV $499,229.64 and strike 0.000001090021054599 BNB.
+        assert_eq!(p.strike_per_token_wei, "1090021054599");
+        assert!((p.effective_fdv_start_usd - 499_229.64).abs() < 0.1);
+        assert!((p.effective_fdv_end_usd - 249_635_084.13).abs() < 1.0);
     }
 
     #[test]
-    fn bootstrap_params_token1() {
+    fn bootstrap_params_token1_rounds_fdv_down() {
+        // Token1 is ceil-aligned so effective FDV never exceeds the $500k / $250M targets.
         let p =
             bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, false, 50).unwrap();
-        assert_eq!(p.tick_lower, 75100);
-        assert_eq!(p.tick_upper, 137250);
-        assert_eq!(p.expected_tick, 137250);
-        assert_eq!(p.strike_per_token_wei, "1091703056768");
+        assert_eq!(p.tick_lower, 75150);
+        assert_eq!(p.tick_upper, 137300);
+        assert_eq!(p.expected_tick, 137300);
+        assert_eq!(p.sqrt_price_x96, "75886083676118338423872741223471");
+        assert_eq!(p.strike_per_token_wei, "1090021054599");
+        assert!((p.effective_fdv_start_usd - 499_229.64).abs() < 0.1);
+        assert!((p.effective_fdv_end_usd - 249_635_084.13).abs() < 1.0);
+        assert!(p.effective_fdv_start_usd <= p.fdv_start_usd);
+        assert!(p.effective_fdv_end_usd <= p.fdv_end_usd);
+    }
+
+    #[test]
+    fn align_tick_ceil_checks() {
+        // 1.0001^137284 is just above the $0.0005 target in TSEA-per-WBNB terms; ceil to 137300.
+        let raw = 1.0 / (0.0005 / 458.0);
+        let ceil = align_tick_ceil(raw, 50).unwrap();
+        assert_eq!(ceil, 137300);
+        assert_eq!(
+            align_tick_ceil(1.0001_f64.powi(137250), 50).unwrap(),
+            137250
+        );
+        // Floor of inverted price would be 137250 and would overshoot FDV upward by ~0.35%.
+        assert_eq!(align_tick(-137284.2, 50).unwrap(), -137300);
     }
 
     #[test]
@@ -485,14 +556,27 @@ mod tests {
         assert_eq!(quote_at_tick(0, 123_456, false).unwrap(), 123_456);
 
         let max_buy = 5_000_000 * WAD;
+        // max_slippage_bps = 0 reproduces the pre-headroom quote.
         assert_eq!(
-            tide_engine_quote(138_155, 250_000_000_000_000_000, false, max_buy).unwrap(),
+            tide_engine_quote(138_155, 250_000_000_000_000_000, false, max_buy, 0).unwrap(),
             249_200_177_882_703_869_728_427
         );
+        // v1.3 BurnEngine holds back maxSlippageBps (150) from the post-fee input before quoting:
+        // effectiveIn = 0.25 * 0.9975 * 0.985 = 0.245634375 WBNB.
         assert_eq!(
-            tide_engine_quote(138_155, 250_000_000_000_000_000, false, 1_000 * WAD).unwrap(),
+            tide_engine_quote(138_155, 250_000_000_000_000_000, false, max_buy, 150).unwrap(),
+            245_462_175_214_463_311_682_501
+        );
+        // Same result from the opposite token ordering (TSEA = token0, normalized mean tick -138155).
+        assert_eq!(
+            tide_engine_quote(-138_155, 250_000_000_000_000_000, true, max_buy, 150).unwrap(),
+            245_462_175_214_463_311_682_501
+        );
+        assert_eq!(
+            tide_engine_quote(138_155, 250_000_000_000_000_000, false, 1_000 * WAD, 150).unwrap(),
             1_000 * WAD
         );
+        assert!(tide_engine_quote(138_155, 1, false, max_buy, 10_001).is_err());
     }
 
     #[test]
