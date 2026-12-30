@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="TIDESEAL — $TSEA on BNB Chain" width="100%">
+</p>
+
 # TIDESEAL Tools (Rust)
 
 Off-chain tooling for **TIDESEAL ($TSEA)**. The on-chain contracts are Solidity on BNB Chain (EVM); this workspace holds Rust code for deterministic math and (next) chain automation.
