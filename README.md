@@ -12,8 +12,9 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 
 | Crate | What it does |
 |---|---|
-| `tideseal-core` | Pure-Rust math mirroring the contracts: TickMath port (`sqrt(1.0001^tick)*2^96`), Bootstrap config generator (ticks + sqrtPriceX96 + strike from FDV targets and a BNB/USD snapshot), founder pool schedule math (month index, redeem quota/cost, vesting numerator), and BP1 pro-rata burn math. |
-| `tideseal-cli` | `tideseal` command-line front end: `bootstrap-config`, `schedule`, `bp1`. Outputs JSON or human-readable text. |
+| `tideseal-core` | Pure-Rust math mirroring the contracts: TickMath port (`sqrt(1.0001^tick)*2^96`), Bootstrap config generator (ticks + sqrtPriceX96 + strike from FDV targets and a BNB/USD snapshot), founder pool schedule math (month index, redeem quota/cost, vesting numerator), BP1 pro-rata burn math, and BurnEngine mean-tick + quote math. |
+| `tideseal-cli` | `tideseal` command-line front end: `bootstrap-config`, `schedule`, `bp1`. Outputs JSON. |
+| `tideseal-keeper` | Permissionless `alloy` keeper for `BurnEngine.settleEpoch()` and chunked Pancake v3 oracle growth, plus a read-only Tide Report (`status`). |
 
 ## Usage
 
@@ -23,6 +24,31 @@ cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 500000 --fdv-end-u
 cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 30000000
 cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 48000000 --redeem-remaining 30000000 --commitment-unvested 18000000 --engine-burned 5000000
 ```
+
+### Keeper
+
+```bash
+# Read-only Tide Report (no key needed)
+cargo run -p tideseal-keeper -- --rpc-url https://bsc-rpc.publicnode.com --engine 0xENGINE status
+
+# Plan oracle growth to 16,000 observations without sending (no key needed)
+cargo run -p tideseal-keeper -- --pool 0xPOOL grow-oracle --target-cardinality 16000 --chunk 500 --dry-run
+
+# Simulate settlement (no key needed)
+cargo run -p tideseal-keeper -- --engine 0xENGINE settle --dry-run
+
+# Real transactions: key comes only from the environment, never from flags or files
+export TIDESEAL_KEEPER_KEY=0x...   # use a low-balance keeper key, not a multisig signer
+cargo run -p tideseal-keeper -- --engine 0xENGINE grow-oracle --target-cardinality 16000 --chunk 500 --max-gas 20000000
+cargo run -p tideseal-keeper -- --engine 0xENGINE run --target-cardinality 16000 --poll-seconds 10
+
+# Environment defaults: TIDESEAL_RPC_URL, TIDESEAL_ENGINE, TIDESEAL_POOL, TIDESEAL_ORACLE_TARGET
+```
+
+Keeper notes:
+- `increaseObservationCardinalityNext` in PancakeSwap v3 writes every new observation slot upfront. Growing to 16,000 cannot fit in one BNB Chain transaction, so the keeper calls it in chunks and auto-shrinks a chunk when `estimate_gas` exceeds `--max-gas` (default 20M).
+- `settleEpoch()` is only sent inside the 30-minute window and only when the WBNB reservoir clears `minSpend`; `status`/`settle --dry-run` simulate the call first and report `oracle_not_ready` instead of sending a reverting transaction.
+- The keeper has no privileges. Any address can run it; a leaked keeper key only wastes that key's gas.
 
 ### Example: Bootstrap config (BNB $458, TSEA = token0)
 

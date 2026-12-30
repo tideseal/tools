@@ -886,6 +886,7 @@ async fn grow_oracle_to_target<P: Provider>(
             serde_json::json!({
                 "event": "grow_chunk",
                 "chunk_index": sent,
+                "chunk_slots": c,
                 "from_cardinality_next": current,
                 "to_cardinality_next": desired,
                 "gas_estimate": est,
