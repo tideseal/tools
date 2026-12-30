@@ -527,8 +527,9 @@ mod tests {
             align_tick_ceil(1.0001_f64.powi(137250), 50).unwrap(),
             137250
         );
-        // Floor of inverted price would be 137250 and would overshoot FDV upward by ~0.35%.
-        assert_eq!(align_tick(-137284.2, 50).unwrap(), -137300);
+        // Token0 floors the WBNB-per-TSEA tick; a price just above 1.0001^-137300 floors to -137300.
+        let price_token0 = 1.0001_f64.powf(-137299.5);
+        assert_eq!(align_tick(price_token0, 50).unwrap(), -137300);
     }
 
     #[test]
