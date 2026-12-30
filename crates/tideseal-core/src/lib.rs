@@ -118,7 +118,7 @@ pub fn quote_at_tick(tick: i32, base_amount: u128, base_is_token0: bool) -> Resu
     let s = tick_to_sqrt_x96(tick)?;
     let s2 = &s * &s;
     let two_192 = BigUint::from(1u8) << 192;
-    let out = if base_is_token0 {
+    let out: BigUint = if base_is_token0 {
         (s2 * BigUint::from(base_amount)) / two_192
     } else {
         (BigUint::from(base_amount) * two_192) / s2
