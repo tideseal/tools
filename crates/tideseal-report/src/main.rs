@@ -146,6 +146,11 @@ macro_rules! read {
     }};
 }
 
+async fn balance_of<P: Provider>(provider: &P, token: Address, owner: Address) -> Result<U256> {
+    let raw = call(provider, token, balanceOfCall { owner }.abi_encode()).await?;
+    Ok(balanceOfCall::abi_decode_returns(&raw).context("decode balanceOf")?)
+}
+
 fn tokens(wei: U256) -> String {
     // 18-decimal fixed format without floating point.
     let s = wei.to_string();
@@ -220,7 +225,7 @@ async fn run() -> Result<()> {
 
     let supply = read!(&provider, tsea, totalSupplyCall);
     let burned = U256::from(1_000_000_000u64) * U256::from(10u64).pow(U256::from(18)) - supply;
-    let reservoir = read!(&provider, wbnb, balanceOfCall { owner: engine });
+    let reservoir = balance_of(&provider, wbnb, engine).await?;
     let start_time = u64_of(read!(&provider, engine, startTimeCall))?;
     let epoch_duration = u64_of(read!(&provider, engine, epochDurationCall))?;
     let max_delay = u64_of(read!(&provider, engine, maxSettleDelayCall))?;
@@ -228,13 +233,7 @@ async fn run() -> Result<()> {
     let status =
         epoch_status(now, start_time, epoch_duration, max_delay, last_finalized).to_string();
 
-    let pool_tsea = read!(
-        &provider,
-        tsea,
-        balanceOfCall {
-            owner: founder_pool
-        }
-    );
+    let pool_tsea = balance_of(&provider, tsea, founder_pool).await?;
     let slot = read!(&provider, pool, slot0Call);
 
     let report = TideReport {
