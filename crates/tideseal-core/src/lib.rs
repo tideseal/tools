@@ -489,29 +489,30 @@ mod tests {
 
     #[test]
     fn bootstrap_params_token0_match_contract_fork() {
+        // Spec v1.4 deployment example: FDV $50k at BNB $458, TSEA = token0.
         let p =
-            bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
-        assert_eq!(p.tick_lower, -137300);
+            bootstrap_params(50_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
+        assert_eq!(p.tick_lower, -160350);
         assert_eq!(p.tick_upper, -75150);
-        assert_eq!(p.expected_tick, -137300);
-        assert_eq!(p.sqrt_price_x96, "82717428958085900124796475");
-        // Effective tick -137300 gives FDV $499,229.64 and strike 0.000001090021054599 BNB.
-        assert_eq!(p.strike_per_token_wei, "1090021054599");
-        assert!((p.effective_fdv_start_usd - 499_229.64).abs() < 0.1);
+        assert_eq!(p.expected_tick, -160350);
+        assert_eq!(p.sqrt_price_x96, "26127488260606905400530315");
+        // Effective tick -160350 gives FDV $49,808.29 and strike 0.000000108751725172 BNB.
+        assert_eq!(p.strike_per_token_wei, "108751725172");
+        assert!((p.effective_fdv_start_usd - 49_808.29).abs() < 0.1);
         assert!((p.effective_fdv_end_usd - 249_635_084.13).abs() < 1.0);
     }
 
     #[test]
     fn bootstrap_params_token1_rounds_fdv_down() {
-        // Token1 is ceil-aligned so effective FDV never exceeds the $500k / $250M targets.
+        // Token1 is ceil-aligned so effective FDV never exceeds the $50k / $250M targets.
         let p =
-            bootstrap_params(500_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, false, 50).unwrap();
+            bootstrap_params(50_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, false, 50).unwrap();
         assert_eq!(p.tick_lower, 75150);
-        assert_eq!(p.tick_upper, 137300);
-        assert_eq!(p.expected_tick, 137300);
-        assert_eq!(p.sqrt_price_x96, "75886083676118338423872741223471");
-        assert_eq!(p.strike_per_token_wei, "1090021054599");
-        assert!((p.effective_fdv_start_usd - 499_229.64).abs() < 0.1);
+        assert_eq!(p.tick_upper, 160350);
+        assert_eq!(p.expected_tick, 160350);
+        assert_eq!(p.sqrt_price_x96, "240248954387660391812425877369667");
+        assert_eq!(p.strike_per_token_wei, "108751725172");
+        assert!((p.effective_fdv_start_usd - 49_808.29).abs() < 0.1);
         assert!((p.effective_fdv_end_usd - 249_635_084.13).abs() < 1.0);
         assert!(p.effective_fdv_start_usd <= p.fdv_start_usd);
         assert!(p.effective_fdv_end_usd <= p.fdv_end_usd);
@@ -519,17 +520,17 @@ mod tests {
 
     #[test]
     fn align_tick_ceil_checks() {
-        // 1.0001^137284 is just above the $0.0005 target in TSEA-per-WBNB terms; ceil to 137300.
-        let raw = 1.0 / (0.0005 / 458.0);
+        // TSEA-per-WBNB target for a $50k FDV; ceil to 160350 so FDV stays below target.
+        let raw = 1.0 / (0.00005 / 458.0);
         let ceil = align_tick_ceil(raw, 50).unwrap();
-        assert_eq!(ceil, 137300);
+        assert_eq!(ceil, 160350);
         assert_eq!(
-            align_tick_ceil(1.0001_f64.powi(137250), 50).unwrap(),
-            137250
+            align_tick_ceil(1.0001_f64.powi(160300), 50).unwrap(),
+            160300
         );
-        // Token0 floors the WBNB-per-TSEA tick; a price just above 1.0001^-137300 floors to -137300.
-        let price_token0 = 1.0001_f64.powf(-137299.5);
-        assert_eq!(align_tick(price_token0, 50).unwrap(), -137300);
+        // Token0 floors the WBNB-per-TSEA tick; a price just above 1.0001^-160350 floors to -160350.
+        let price_token0 = 1.0001_f64.powf(-160349.5);
+        assert_eq!(align_tick(price_token0, 50).unwrap(), -160350);
     }
 
     #[test]

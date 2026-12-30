@@ -24,7 +24,7 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 
 ```bash
 cargo test --workspace
-cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 500000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0
+cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0
 cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 30000000
 cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 48000000 --redeem-remaining 30000000 --commitment-unvested 18000000 --engine-burned 5000000
 ```
@@ -54,21 +54,21 @@ Keeper notes:
 - `settleEpoch()` is only sent inside the 30-minute window and only when the WBNB reservoir clears `minSpend`; `status`/`settle --dry-run` simulate the call first and report `oracle_not_ready` instead of sending a reverting transaction.
 - The keeper has no privileges. Any address can run it; a leaked keeper key only wastes that key's gas.
 
-### Example: Bootstrap config (BNB $458, TSEA = token0)
+### Example: Bootstrap config (FDV $50k at BNB $458, TSEA = token0)
 
 ```json
 {
-  "tick_lower": -137300,
+  "tick_lower": -160350,
   "tick_upper": -75150,
-  "expected_tick": -137300,
-  "sqrt_price_x96": "82717428958085900124796475",
-  "strike_per_token_wei": "1090021054599",
-  "effective_fdv_start_usd": 499229.64,
+  "expected_tick": -160350,
+  "sqrt_price_x96": "26127488260606905400530315",
+  "strike_per_token_wei": "108751725172",
+  "effective_fdv_start_usd": 49808.29,
   "effective_fdv_end_usd": 249635084.13
 }
 ```
 
-For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 137300`, `expected_tick = 137300`, `sqrt_price_x96 = 75886083676118338423872741223471`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price.
+For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 160350`, `expected_tick = 160350`, `sqrt_price_x96 = 240248954387660391812425877369667`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price. The deployment snapshot at 31 Dec 2026 uses the v1.4 allocation: 97% LP (970M), 1% Redeem (10M), 2% Commitment (20M).
 
 ## Other crates (next)
 
