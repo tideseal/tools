@@ -148,7 +148,7 @@ macro_rules! read {
 
 async fn balance_of<P: Provider>(provider: &P, token: Address, owner: Address) -> Result<U256> {
     let raw = call(provider, token, balanceOfCall { owner }.abi_encode()).await?;
-    Ok(balanceOfCall::abi_decode_returns(&raw).context("decode balanceOf")?)
+    balanceOfCall::abi_decode_returns(&raw).context("decode balanceOf")
 }
 
 fn tokens(wei: U256) -> String {
