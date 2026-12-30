@@ -289,7 +289,7 @@ fn short_err(err: &anyhow::Error) -> String {
 async fn eth_call<P: Provider>(provider: &P, to: Address, data: Vec<u8>) -> Result<Vec<u8>> {
     let tx = TransactionRequest::default().with_to(to).with_input(data);
     let out = provider
-        .call(&tx)
+        .call(tx)
         .await
         .with_context(|| format!("eth_call to {to} failed"))?;
     Ok(out.to_vec())
@@ -680,7 +680,7 @@ async fn try_settle<P: Provider>(
     }
 
     let mut tx = settle_tx(engine, from);
-    if let Err(err) = provider.call(&tx).await {
+    if let Err(err) = provider.call(tx.clone()).await {
         return Ok(SettleOutcome {
             action: "simulation_failed".into(),
             reason: Some("settleEpoch reverted in eth_call".into()),
@@ -692,7 +692,7 @@ async fn try_settle<P: Provider>(
         });
     }
 
-    let estimate = match provider.estimate_gas(&tx).await {
+    let estimate = match provider.estimate_gas(tx.clone()).await {
         Ok(g) => g,
         Err(err) => {
             return Ok(SettleOutcome {
@@ -793,7 +793,7 @@ async fn estimate_grow_chunk<P: Provider>(
             .checked_add(c)
             .ok_or_else(|| anyhow!("cardinality overflow"))?;
         let tx = grow_tx(pool, desired, from);
-        match provider.estimate_gas(&tx).await {
+        match provider.estimate_gas(tx).await {
             Ok(est) => {
                 let limit = est + est / 5;
                 if limit <= max_gas {
