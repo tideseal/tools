@@ -1,0 +1,18 @@
+[package]
+name = "tideseal-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only Tide Report JSON generator for TIDESEAL (static dashboard data for Cloudflare Pages)"
+
+[[bin]]
+name = "tideseal-report"
+path = "src/main.rs"
+
+[dependencies]
+alloy = { version = "2", features = ["essentials"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
