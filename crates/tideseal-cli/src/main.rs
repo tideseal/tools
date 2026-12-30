@@ -182,6 +182,8 @@ fn run() -> Result<(), String> {
                 "x_tokens": format_tokens(r.x.parse::<u128>().map_err(|e| e.to_string())?),
                 "x_redeem_tokens": format_tokens(r.x_redeem.parse::<u128>().map_err(|e| e.to_string())?),
                 "x_commitment_tokens": format_tokens(r.x_commitment.parse::<u128>().map_err(|e| e.to_string())?),
+                "redeem_remaining_after_wei": r.redeem_remaining_after,
+                "commitment_unvested_after_wei": r.commitment_unvested_after,
                 "pool_after_tokens": format_tokens(r.pool_after.parse::<u128>().map_err(|e| e.to_string())?),
                 "supply_after_tokens": format_tokens(r.supply_after.parse::<u128>().map_err(|e| e.to_string())?),
             });
