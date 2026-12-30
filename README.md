@@ -19,6 +19,7 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 | `tideseal-core` | Pure-Rust math mirroring the contracts: TickMath port (`sqrt(1.0001^tick)*2^96`), Bootstrap config generator (ticks + sqrtPriceX96 + strike from FDV targets and a BNB/USD snapshot), founder pool schedule math (month index, redeem quota/cost, vesting numerator), BP1 pro-rata burn math, and BurnEngine mean-tick + quote math. |
 | `tideseal-cli` | `tideseal` command-line front end: `bootstrap-config`, `schedule`, `bp1`. Outputs JSON. |
 | `tideseal-keeper` | Permissionless `alloy` keeper for `BurnEngine.settleEpoch()` and chunked Pancake v3 oracle growth, plus a read-only Tide Report (`status`). |
+| `tideseal-report` | Read-only `alloy` Tide Report JSON generator for a deployed system; outputs `tide-report.json` for a static Cloudflare Pages site (`crates/tideseal-report/site/`). |
 
 ## Usage
 
@@ -70,9 +71,19 @@ Keeper notes:
 
 For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 160350`, `expected_tick = 160350`, `sqrt_price_x96 = 240248954387660391812425877369667`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price. The deployment snapshot at 31 Dec 2026 uses the v1.4 allocation: 97% LP (970M), 1% Redeem (10M), 2% Commitment (20M).
 
+### Tide Report static
+
+```bash
+# Reads on-chain state and writes JSON (no key needed)
+cargo run -p tideseal-report -- --rpc-url https://bsc-rpc.publicnode.com --engine 0xENGINE --out tide-report.json
+
+# Static dashboard: copy site/index.html + tide-report.json into a Cloudflare Pages / GitHub Pages folder
+```
+
+The site folder is `crates/tideseal-report/site/` (`index.html` + `data.example.json`). Rename/copy the generated JSON to `data.json` next to `index.html`. The example file is illustrative only; the running site must never claim audited/deployed status unless true.
+
 ## Other crates (next)
 
-- `tideseal-report` — indexer/reporter for the static dashboard (Cloudflare Pages).
 - Future: ZK/PQC off-chain provers (SP1/RISC Zero, SLH-DSA signer) for the PQ roadmap only — no PQ claims for the token.
 
 ## License

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TIDESEAL — Tide Report</title>
+<style>
+  :root { --bg:#05111c; --panel:#0a1d2d; --line:rgba(126,224,235,.18); --text:#e9f6f8; --muted:#8fb3bd; --aqua:#4fe3e8; --coral:#ff7a5c; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:radial-gradient(1100px 600px at 15% -10%, rgba(38,160,178,.22), transparent 60%), var(--bg); color:var(--text); font-family:"Segoe UI",system-ui,-apple-system,Arial,sans-serif; }
+  header { padding:22px 28px 16px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }
+  h1 { margin:0; font-size:21px; letter-spacing:.12em; }
+  h1 span { color:var(--aqua); letter-spacing:.02em; font-weight:600; }
+  header p { margin:0; color:var(--muted); font-size:13px; }
+  main { max-width:1180px; margin:0 auto; padding:24px 28px 56px; }
+  .status { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:18px; }
+  .pill { padding:5px 12px; border-radius:999px; border:1px solid var(--line); font-size:12.5px; color:var(--aqua); background:rgba(79,227,232,.08); }
+  .pill.warn { color:var(--coral); border-color:rgba(255,122,92,.35); background:rgba(255,122,92,.08); }
+  .grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; }
+  @media (max-width:980px){ .grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  @media (max-width:560px){ .grid { grid-template-columns:1fr; } header,main { padding-left:16px; padding-right:16px; } }
+  .card { background:linear-gradient(180deg,#0d2638,#0a1d2d); border:1px solid var(--line); border-radius:14px; padding:16px; }
+  .card h2 { margin:0 0 8px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:600; }
+  .big { font-size:22px; font-weight:700; line-height:1.2; word-break:break-word; }
+  .sub { margin-top:6px; color:var(--muted); font-size:12.5px; line-height:1.45; }
+  .wide { grid-column:span 2; }
+  @media (max-width:560px){ .wide { grid-column:span 1; } }
+  .note { margin-top:22px; padding:16px; border:1px solid var(--line); border-radius:14px; color:var(--muted); font-size:13px; line-height:1.6; }
+  code { color:#a7eef0; font-family:Consolas,ui-monospace,monospace; }
+  a { color:var(--aqua); }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>TIDESEAL <span>— Tide Report</span></h1></div>
+  <p id="meta">Loading…</p>
+</header>
+<main>
+  <div class="status">
+    <span class="pill" id="phase">status: …</span>
+    <span class="pill" id="oracle">oracle: …</span>
+    <span class="pill warn">No price, listing, or return promises</span>
+  </div>
+
+  <div class="grid">
+    <div class="card"><h2>Total supply</h2><div class="big" id="supply">—</div><div class="sub" id="burned">—</div></div>
+    <div class="card"><h2>BurnEngine reservoir</h2><div class="big" id="reservoir">—</div><div class="sub">WBNB available for future epochs</div></div>
+    <div class="card"><h2>Last finalized epoch</h2><div class="big" id="epoch">—</div><div class="sub" id="twap">—</div></div>
+    <div class="card"><h2>Pool tick</h2><div class="big" id="tick">—</div><div class="sub" id="poolcard">—</div></div>
+    <div class="card wide"><h2>FounderPool (unexercised / unvested)</h2><div class="big" id="pool">—</div><div class="sub" id="poolbal">—</div></div>
+    <div class="card wide"><h2>FounderLock ledger</h2><div class="big" id="lock">—</div><div class="sub">Redeem cliff 12 + linear 60 months; Commitment claimable from month 36; BP1 burns reduce unvested pool buckets.</div></div>
+  </div>
+
+  <div class="note">
+    <p id="disclaimer"></p>
+    <p>Block <code id="block">—</code> · chain <code id="chain">—</code> · engine <code id="engine">—</code> · pool <code id="pooladdr">—</code></p>
+    <p>Data source: on-chain reads via <code>tideseal-report</code> (<a href="https://github.com/tideseal/tools">tideseal/tools</a>). Static file: <code>data.json</code>. Not financial advice.</p>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+function fmtWeth(wei) {
+  if (!wei) return '—';
+  const s = wei.toString().padStart(19, '0');
+  const i = s.slice(0, -18), f = s.slice(-18).replace(/0+$/, '');
+  const num = Number(s) / 1e18;
+  return (f ? i + '.' + f.slice(0, 6) : i) + ' (' + num.toLocaleString(undefined,{maximumFractionDigits:4}) + ')';
+}
+function fmtTok(wei) {
+  if (!wei) return '—';
+  const s = wei.toString().padStart(19, '0');
+  const i = s.slice(0, -18), f = s.slice(-18).replace(/0+$/, '');
+  return f ? i + '.' + f.slice(0, 4) : i;
+}
+fetch('./data.json', {cache:'no-store'}).then(r => { if (!r.ok) throw new Error('data.json not found'); return r.json(); }).then(d => {
+  $('meta').textContent = 'block ' + d.block_number + ' · timestamp ' + d.block_timestamp;
+  $('phase').textContent = 'epoch: ' + d.engine.status;
+  $('oracle').textContent = 'cardinalityNext: ' + d.pool.observation_cardinality_next + ' / 16000';
+  $('supply').textContent = fmtTok(d.supply.total_supply_wei) + ' TSEA';
+  $('burned').textContent = 'Burned so far: ' + fmtTok(d.supply.burned_wei) + ' TSEA (supply cap 1,000,000,000)';
+  $('reservoir').textContent = fmtWeth(d.engine.reservoir_wbnb_wei) + ' WBNB';
+  $('epoch').textContent = '#' + d.engine.last_finalized_epoch;
+  $('twap').textContent = 'TWAP baseline set: ' + d.engine.last_twap_set + ' · last TSEA tick: ' + d.engine.last_tsea_tick;
+  $('tick').textContent = String(d.pool.tick);
+  $('poolcard').textContent = 'observationCardinality: ' + d.pool.observation_cardinality + ' · index: ' + d.pool.observation_index;
+  $('pool').textContent = 'Redeem left: ' + fmtTok(d.founder.redeem_remaining_wei) + ' · Commitment unvested: ' + fmtTok(d.founder.commitment_unvested_wei);
+  $('poolbal').textContent = 'FounderPool TSEA balance: ' + fmtTok(d.founder.founder_pool_tsea_wei) + ' · last vest month: ' + d.founder.last_vest_month;
+  $('lock').textContent = 'Redeem total ' + fmtTok(d.founder.redeem_total_wei) + ' · released ' + fmtTok(d.founder.redeem_released_wei) + ' · Commitment vested ' + fmtTok(d.founder.commitment_vested_wei) + ' · claimed ' + fmtTok(d.founder.commitment_claimed_wei);
+  $('disclaimer').textContent = d.disclaimer;
+  $('block').textContent = d.block_number; $('chain').textContent = d.chain_id;
+  $('engine').textContent = d.engine.address; $('pooladdr').textContent = d.pool.address;
+}).catch(err => {
+  $('meta').textContent = 'No data.json yet — generate with `tideseal-report` after deployment. (' + err.message + ')';
+  document.querySelectorAll('.big').forEach(e => e.textContent = '—');
+});
+</script>
+</body>
+</html>
