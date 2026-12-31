@@ -11,7 +11,7 @@ cargo run -p tideseal-report -- \
   --out data.json
 ```
 
-Copy `index.html` and `data.json` into a static host folder (Cloudflare Pages / GitHub Pages). No server, no keys, no cookies.
+Copy `index.html` and `data.json` into a static host folder (Cloudflare Pages / GitHub Pages). The page runs in the browser from those two files and sets no cookies.
 
 ## Before deployment
 

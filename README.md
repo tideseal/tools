@@ -4,9 +4,9 @@
 
 # TIDESEAL Tools (Rust)
 
-Off-chain tooling for **TIDESEAL ($TSEA)**. The on-chain contracts are Solidity on BNB Chain (EVM); this workspace holds Rust code for deterministic math and (next) chain automation.
+Off-chain tooling for **TIDESEAL ($TSEA)**. The on-chain contracts are Solidity on BNB Chain (EVM); this workspace holds Rust code for deterministic math, chain automation, and Tide Report generation.
 
-> Status: early. Not audited, not deployed. Nothing here is financial advice.
+> Status: pre-audit, not deployed; no TSEA token exists on mainnet yet. Nothing here is financial advice.
 
 ## Why Rust here
 
@@ -21,13 +21,17 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 | `tideseal-keeper` | Permissionless `alloy` keeper for `BurnEngine.settleEpoch()` and chunked Pancake v3 oracle growth, plus a read-only Tide Report (`status`). |
 | `tideseal-report` | Read-only `alloy` Tide Report JSON generator for a deployed system; outputs `tide-report.json` for a static Cloudflare Pages site (`crates/tideseal-report/site/`). |
 
+Tests: 10 in `tideseal-core`, 2 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
+
+Known gap (31 Dec 2026): the founder-schedule helpers in `tideseal-core` (`redeem_unlock_numerator`, `redeem_entitlement`, `commitment_claimable`) and the `tideseal-cli schedule` output still encode the pre-v1.4 locks: 48-month Redeem vesting after the 12-month cliff (fully vested at month 60) and a month-24 Commitment claim. Spec v1.4 E1 and the contracts use 60-month vesting (fully vested at month 72) and a month-36 Commitment claim, and the CLI `--redeem-remaining` default is still 30,000,000 instead of 10,000,000. Ticks, Bootstrap parameters, BP1, and BurnEngine quote math match the v1.4 contracts. The schedule helpers need a code fix before the audit freeze.
+
 ## Usage
 
 ```bash
 cargo test --workspace
 cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0
-cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 30000000
-cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 48000000 --redeem-remaining 30000000 --commitment-unvested 18000000 --engine-burned 5000000
+cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 10000000
+cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 28000000 --redeem-remaining 10000000 --commitment-unvested 18000000 --engine-burned 5000000
 ```
 
 ### Keeper
