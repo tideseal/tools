@@ -21,9 +21,17 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 | `tideseal-keeper` | Permissionless `alloy` keeper for `BurnEngine.settleEpoch()` and chunked Pancake v3 oracle growth, plus a read-only Tide Report (`status`). |
 | `tideseal-report` | Read-only `alloy` Tide Report JSON generator for a deployed system; outputs `tide-report.json` for a static Cloudflare Pages site (`crates/tideseal-report/site/`). |
 
-Tests: 10 in `tideseal-core`, 2 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
+Tests: 13 in `tideseal-core`, 6 in `tideseal-cli`, 12 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
 
 Founder schedule (spec v1.4 / E1, mirrors `FounderPool` and `FounderLock`): Redeem vests with a 12-month cliff plus 60 linear months, `V(m) = 0` for `m <= 12`, `(m - 12) / 60` for `12 < m < 72`, and `1` for `m >= 72` (fully vested at month 72). Commitment is claimable and transferable only from month 36. Initial buckets are 10,000,000 Redeem and 20,000,000 Commitment. `tideseal-cli schedule` defaults `--redeem-remaining` to `10000000`, reports `redeem_unlock_numerator_over_60`, and marks `commitment_transferable` true only from month 36.
+
+`tideseal-cli schedule` also mirrors `FounderPool`'s monthly cap snapshot. On-chain, the first `exerciseRedeem` in a month snapshots `monthCap = redeemRemaining / (120 - month)` and further exercises that month are limited by `monthCap - exercisedInMonth`; a new month recomputes the cap from the then-current `redeemRemaining` (after partial exercises or BP1 burns). Pass the on-chain public values with `--month-cap <TSEA>`, `--month-cap-month <m>` and `--exercised-in-month <TSEA>`:
+
+- `--month-cap` defaults to `0`, which means "no snapshot supplied" and returns the fresh quota from `--redeem-remaining`.
+- A non-zero `--month-cap` requires `--month-cap-month`; month `0` is a valid snapshot month (do not omit it). `--exercised-in-month` and `--month-cap-month` without a non-zero `--month-cap` are rejected rather than silently ignored.
+- When `--month-cap-month` equals the current month, `redeem_quota_*` (and its cost) is the remaining allowance `min(monthCap - exercisedInMonth, redeemRemaining)`. Otherwise the snapshot is stale and a fresh quota is computed.
+- Output keeps `redeem_quota_tokens`, `redeem_quota_wei` and `redeem_quota_cost` (now the remaining allowance for the month) and adds `redeem_quota_source` (`fresh`, `month_cap_snapshot` or `window_closed`), `month_cap_month`, `month_cap_tokens`, `month_cap_wei`, `exercised_in_month_tokens` and `exercised_in_month_wei`. Snapshot fields are `null` unless the snapshot applies to the current month.
+- `bp1` with an empty pool (`--pool 0`) now reports the post-burn supply `supply - engine_burned` even though FounderPool's own burn `x` is zero, matching on-chain `FounderPool.onProtocolBurn` early return after `BurnEngine` has already burned.
 
 ## Usage
 
@@ -31,6 +39,8 @@ Founder schedule (spec v1.4 / E1, mirrors `FounderPool` and `FounderLock`): Rede
 cargo test --workspace
 cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0
 cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 10000000
+# Same month after a 50,000 TSEA exercise: quota is the snapshot cap (83,333.333...) minus 50,000 = 33,333.333...
+cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 9950000 --redeem-total 50000 --month-cap 83333.333333333333333333 --month-cap-month 0 --exercised-in-month 50000
 cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 28000000 --redeem-remaining 10000000 --commitment-unvested 18000000 --engine-burned 5000000
 ```
 
@@ -51,12 +61,19 @@ export TIDESEAL_KEEPER_KEY=0x...   # use a low-balance keeper key, not a multisi
 cargo run -p tideseal-keeper -- --engine 0xENGINE grow-oracle --target-cardinality 16000 --chunk 500 --max-gas 20000000
 cargo run -p tideseal-keeper -- --engine 0xENGINE run --target-cardinality 16000 --poll-seconds 10
 
-# Environment defaults: TIDESEAL_RPC_URL, TIDESEAL_ENGINE, TIDESEAL_POOL, TIDESEAL_ORACLE_TARGET
+# Run-loop resilience knobs (all optional; defaults shown)
+#   --receipt-timeout-seconds 120   (env TIDESEAL_RECEIPT_TIMEOUT_SECS; applies to grow-oracle, settle and run)
+#   --max-backoff-seconds 300       (run only; caps exponential retry backoff after failed iterations)
+
+# Environment defaults: TIDESEAL_RPC_URL, TIDESEAL_ENGINE, TIDESEAL_POOL, TIDESEAL_ORACLE_TARGET,
+# TIDESEAL_RECEIPT_TIMEOUT_SECS
 ```
 
 Keeper notes:
-- `increaseObservationCardinalityNext` in PancakeSwap v3 writes every new observation slot upfront. Growing to 16,000 cannot fit in one BNB Chain transaction, so the keeper calls it in chunks and auto-shrinks a chunk when `estimate_gas` exceeds `--max-gas` (default 20M).
-- `settleEpoch()` is only sent inside the 30-minute window and only when the WBNB reservoir clears `minSpend`; `status`/`settle --dry-run` simulate the call first and report `oracle_not_ready` instead of sending a reverting transaction.
+- `increaseObservationCardinalityNext` in PancakeSwap v3 writes every new observation slot upfront. Growing to 16,000 cannot fit in one BSC transaction, so the keeper calls it in chunks and auto-shrinks a chunk when `estimate_gas` exceeds `--max-gas` (default 20M).
+- `settleEpoch()` is only sent inside the 30-minute window and only when TWAP is readable. The keeper's settle gate mirrors `BurnEngine.settleEpoch()` ordering: the TWAP circuit breaker is evaluated before the `minSpend` guard. A terminal breaker skip (`breaker_would_skip == true`, i.e. TSEA TWAP rose more than `maxTwapRiseTicks` vs the last finalized tick) is sent even when the WBNB reservoir is below `minSpend`, because on-chain that call finalizes the epoch and updates the TWAP baseline (`lastTseaTick`/`lastTwapSet`). When the breaker is not triggered and spend is below `minSpend`, the keeper reports `skip`/`below_min_spend` and retries later in the same window instead of sending. `status`, `recommended_action` and `run` use the same precedence. `status`/`settle --dry-run` simulate the call first and report `oracle_not_ready` instead of sending a reverting transaction. Settle outcomes triggered by the breaker carry `"reason": "circuit_breaker_skip"`.
+- `run` is resilient to transient RPC problems: every `build_status`, gas estimate, gas-price/chain-id fetch and transaction send is scoped to one iteration. Without `--once`, a failed iteration is logged as `{"event":"iteration_error","consecutive_failures":N,"retry_in_seconds":S,"error":"..."}` and retried after bounded exponential backoff (`poll_seconds * 2^(N-1)`, capped by `--max-backoff-seconds`, default 300s); the failure counter resets after a successful cycle. With `--once`, the first error is returned and the process exits non-zero.
+- Transaction receipts are awaited with a hard timeout (`--receipt-timeout-seconds`, env `TIDESEAL_RECEIPT_TIMEOUT_SECS`, default 120s). A timeout returns an error naming the transaction hash instead of waiting forever; the transaction may still be mined, so `run` re-reads chain state on the next cycle (a later cycle resends only if state still shows work to do).
 - The keeper has no privileges. Any address can run it; a leaked keeper key only wastes that key's gas.
 
 ### Example: Bootstrap config (FDV $50k at BNB $458, TSEA = token0)

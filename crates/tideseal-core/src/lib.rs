@@ -10,8 +10,8 @@
 //!   spec-to-code review (D-09); the rest of the crate is plain MIT math.
 //! - [`bootstrap_params`]: tick range, initial `sqrtPriceX96` and redeem strike price
 //!   from FDV targets and a BNB/USD snapshot.
-//! - [`month_index`], [`redeem_quota`], [`redeem_cost`], [`redeem_entitlement`],
-//!   [`commitment_claimable`]: founder pool schedule helpers (spec v1.4 / E1: Redeem cliff 12 +
+//! - [`month_index`], [`redeem_quota`], [`redeem_quota_effective`], [`redeem_cost`],
+//!   [`redeem_entitlement`], [`commitment_claimable`]: founder pool schedule helpers (spec v1.4 / E1: Redeem cliff 12 +
 //!   linear 60 months, fully vested at month 72; Commitment claimable from month 36).
 //! - [`bp1_burn`]: FounderPool pro-rata burn (BP1) math.
 //! - [`mean_tick`], [`quote_at_tick`], [`tide_engine_quote`]: BurnEngine TWAP mean tick and
@@ -307,6 +307,55 @@ pub fn redeem_quota(redeem_remaining: u128, month: u64) -> u128 {
     }
 }
 
+/// Remaining Redeem exercise allowance for `month`, honoring `FounderPool`'s month-cap snapshot.
+///
+/// On-chain, the first `exerciseRedeem` in a month snapshots `monthCap = redeemRemaining /
+/// (120 - month)`, sets `monthCapMonth = month` and resets `exercisedInMonth = 0`. Further
+/// exercises in the same month are capped by `exercisedInMonth + amount <= monthCap`, so a partial
+/// exercise or a BP1 burn after the snapshot does not shrink the rest of that month's allowance.
+/// A new month re-snapshots from the then-current `redeemRemaining`.
+///
+/// - `month_cap == 0` means no snapshot is supplied (fresh quota; `month_cap_month` must be `None`
+///   and `exercised_in_month` must be 0).
+/// - `month_cap > 0` requires `month_cap_month` (month 0 is valid and is not "unset").
+/// - When `month_cap_month == month`, the allowance is `min(month_cap - exercised_in_month,
+///   redeem_remaining)` (saturating, matching the on-chain `OverQuota` checks).
+/// - Otherwise (snapshot from an earlier month, or no snapshot) the fresh `redeem_quota` applies.
+/// - Once the window is closed (`month >= 120`) the allowance is always zero.
+pub fn redeem_quota_effective(
+    redeem_remaining: u128,
+    month: u64,
+    month_cap: u128,
+    month_cap_month: Option<u64>,
+    exercised_in_month: u128,
+) -> Result<u128, String> {
+    if month_cap == 0 {
+        if month_cap_month.is_some() || exercised_in_month > 0 {
+            return Err(
+                "month_cap_month/exercised_in_month require month_cap > 0 (0 means unset)".into(),
+            );
+        }
+    } else {
+        let cap_month =
+            month_cap_month.ok_or_else(|| "month_cap > 0 requires month_cap_month".to_string())?;
+        if cap_month > month {
+            return Err(format!(
+                "month_cap_month {cap_month} is after current month {month}"
+            ));
+        }
+    }
+    if month >= MAX_MONTHS {
+        return Ok(0);
+    }
+    if month_cap > 0 && month_cap_month == Some(month) {
+        Ok(month_cap
+            .saturating_sub(exercised_in_month)
+            .min(redeem_remaining))
+    } else {
+        Ok(redeem_quota(redeem_remaining, month))
+    }
+}
+
 /// Cost in BNB wei = tokensWei * strikePerTokenWei / 1e18.
 pub fn redeem_cost(tokens_wei: u128, strike_per_token_wei: u128) -> Result<u128, String> {
     let prod = BigUint::from(tokens_wei) * BigUint::from(strike_per_token_wei);
@@ -378,6 +427,8 @@ pub fn bp1_burn(
         return Err("pool != redeem_remaining + commitment_unvested".into());
     }
     if engine_burned == 0 || pool == 0 {
+        // FounderPool.onProtocolBurn returns early here, but BurnEngine has already burned
+        // `engine_burned` TSEA, so total supply still drops by that amount.
         return Ok(Bp1Result {
             x: "0".into(),
             x_redeem: "0".into(),
@@ -385,7 +436,7 @@ pub fn bp1_burn(
             redeem_remaining_after: redeem_remaining.to_string(),
             commitment_unvested_after: commitment_unvested.to_string(),
             pool_after: pool.to_string(),
-            supply_after: supply_before.to_string(),
+            supply_after: supply_before.saturating_sub(engine_burned).to_string(),
         });
     }
     if supply_before <= pool || engine_burned >= supply_before {
@@ -701,6 +752,116 @@ mod tests {
             r.redeem_remaining_after.parse::<u128>().unwrap(),
             redeem - r.x_redeem.parse::<u128>().unwrap()
         );
+    }
+
+    #[test]
+    fn bp1_early_return_still_accounts_for_engine_burn() {
+        // FounderPool.onProtocolBurn returns early when pool == 0, but BurnEngine already burned
+        // engineBurned TSEA before calling it. The pool burn x is zero and supply still drops.
+        let supply = 1_000_000_000 * WAD;
+        let burned = 5_000_000 * WAD;
+        let r = bp1_burn(supply, 0, 0, 0, burned).unwrap();
+        assert_eq!(r.x, "0");
+        assert_eq!(r.x_redeem, "0");
+        assert_eq!(r.x_commitment, "0");
+        assert_eq!(r.pool_after, "0");
+        assert_eq!(r.supply_after, (995_000_000 * WAD).to_string());
+        assert_eq!(
+            r.supply_after.parse::<u128>().unwrap(),
+            supply.saturating_sub(burned)
+        );
+
+        // No engine burn: supply is unchanged and the pool is untouched.
+        let pool = 28_000_000 * WAD;
+        let r = bp1_burn(supply, pool, 10_000_000 * WAD, 18_000_000 * WAD, 0).unwrap();
+        assert_eq!(r.x, "0");
+        assert_eq!(r.pool_after, pool.to_string());
+        assert_eq!(r.supply_after, supply.to_string());
+
+        // Defensive saturation if a caller passes a burn larger than supply with an empty pool.
+        let r = bp1_burn(1_000, 0, 0, 0, 5_000).unwrap();
+        assert_eq!(r.supply_after, "0");
+
+        // Pool accounting is still validated on the early-return path.
+        assert!(bp1_burn(supply, 1, 1, 1, burned).is_err());
+    }
+
+    #[test]
+    fn redeem_quota_effective_honors_month_cap_snapshot() {
+        let t0 = parse_tokens("10000000").unwrap();
+        let cap0 = redeem_quota(t0, 0);
+        assert_eq!(cap0, 83_333_333_333_333_333_333_333);
+
+        // No snapshot supplied: fresh quota from current remaining.
+        assert_eq!(
+            redeem_quota_effective(t0, 0, 0, None, 0).unwrap(),
+            redeem_quota(t0, 0)
+        );
+        assert_eq!(redeem_quota_effective(t0, 120, 0, None, 0).unwrap(), 0);
+
+        // First exercise of month 0: 50,000 TSEA. Snapshot cap stays 83,333.333...; the remaining
+        // allowance this month is cap - exercisedInMonth = 33,333.333..., NOT remaining / 120.
+        let exercised = parse_tokens("50000").unwrap();
+        let remaining = t0 - exercised;
+        let allowance = redeem_quota_effective(remaining, 0, cap0, Some(0), exercised).unwrap();
+        assert_eq!(allowance, cap0 - exercised);
+        assert_eq!(format_tokens(allowance), "33333.333333333333333333");
+        assert_ne!(allowance, redeem_quota(remaining, 0));
+        let cost = redeem_cost(allowance, 108_751_725_172).unwrap();
+        assert_eq!(
+            cost,
+            redeem_cost(cap0 - exercised, 108_751_725_172).unwrap()
+        );
+
+        // Same month after a BP1 burn: remaining shrinks further, snapshot cap and exercised are
+        // unchanged, so the allowance is still cap - exercised (and never exceeds remaining).
+        let remaining_after_bp1 = parse_tokens("9000000").unwrap();
+        assert_eq!(
+            redeem_quota_effective(remaining_after_bp1, 0, cap0, Some(0), exercised).unwrap(),
+            cap0 - exercised
+        );
+        assert_eq!(
+            redeem_quota_effective(parse_tokens("1000").unwrap(), 0, cap0, Some(0), exercised)
+                .unwrap(),
+            parse_tokens("1000").unwrap()
+        );
+
+        // Next month: the old snapshot no longer applies; a fresh quota is computed from the
+        // current remaining (9,950,000 / 119), not from the stale month-0 cap.
+        let next_month = redeem_quota_effective(remaining, 1, cap0, Some(0), exercised).unwrap();
+        assert_eq!(next_month, redeem_quota(remaining, 1));
+        assert_ne!(next_month, cap0 - exercised);
+
+        // Exhausted snapshot saturates to zero.
+        assert_eq!(
+            redeem_quota_effective(remaining, 0, cap0, Some(0), cap0).unwrap(),
+            0
+        );
+        assert_eq!(
+            redeem_quota_effective(remaining, 0, cap0, Some(0), cap0 + WAD).unwrap(),
+            0
+        );
+
+        // Window closed always yields zero, even with a stale snapshot.
+        assert_eq!(
+            redeem_quota_effective(remaining, 120, cap0, Some(0), exercised).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn redeem_quota_effective_rejects_inconsistent_snapshots() {
+        let remaining = parse_tokens("10000000").unwrap();
+        // month_cap > 0 requires month_cap_month (month 0 is a valid value once supplied).
+        assert!(redeem_quota_effective(remaining, 0, remaining, None, 0).is_err());
+        assert!(redeem_quota_effective(remaining, 0, remaining, Some(0), 0).is_ok());
+        // Future snapshot month is invalid.
+        assert!(redeem_quota_effective(remaining, 1, remaining, Some(2), 0).is_err());
+        // 0 means unset, so dependent fields without month_cap are rejected rather than ignored.
+        assert!(redeem_quota_effective(remaining, 0, 0, Some(0), 0).is_err());
+        assert!(redeem_quota_effective(remaining, 0, 0, None, 1).is_err());
+        // Rejected even after the window closes.
+        assert!(redeem_quota_effective(remaining, 120, 0, None, 1).is_err());
     }
 
     #[test]

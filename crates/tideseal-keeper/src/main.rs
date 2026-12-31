@@ -79,6 +79,15 @@ struct Cli {
     /// Pool address (only needed for `grow-oracle` when --engine is omitted).
     #[arg(long, env = "TIDESEAL_POOL", global = true)]
     pool: Option<Address>,
+    /// Maximum seconds to wait for a transaction receipt before the action fails with a timeout
+    /// error. A timed-out transaction may still be mined; `run` re-reads chain state next cycle.
+    #[arg(
+        long,
+        env = "TIDESEAL_RECEIPT_TIMEOUT_SECS",
+        global = true,
+        default_value_t = 120
+    )]
+    receipt_timeout_seconds: u64,
     #[command(subcommand)]
     command: Commands,
 }
@@ -119,6 +128,9 @@ enum Commands {
         max_gas: u64,
         #[arg(long, default_value_t = 10)]
         poll_seconds: u64,
+        /// Upper bound in seconds for the exponential retry backoff after a failed iteration.
+        #[arg(long, default_value_t = 300)]
+        max_backoff_seconds: u64,
         /// Run one cycle and exit.
         #[arg(long)]
         once: bool,
@@ -422,6 +434,60 @@ fn evaluate_epoch(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleGate {
+    /// Send settleEpoch(). `breaker_skip` is true when the circuit breaker makes this epoch a
+    /// terminal skip that still has to be finalized on-chain.
+    Attempt {
+        breaker_skip: bool,
+    },
+    SkipPhase,
+    SkipOracleNotReady,
+    SkipBelowMinSpend,
+}
+
+/// Mirrors BurnEngine.settleEpoch() ordering: settlement-window checks first, then the TWAP read
+/// (needed for the circuit breaker), then the terminal breaker skip, and only afterwards the
+/// retryable `spend < minSpend` guard. A terminal breaker skip must still be sent even when the
+/// reservoir is below minSpend, because settleEpoch() finalizes the epoch and updates the TWAP
+/// baseline in that branch. When the breaker is not triggered, below-minSpend keeps retrying.
+fn evaluate_settle_gate(
+    phase: &str,
+    oracle_ready: bool,
+    breaker_would_skip: Option<bool>,
+    below_min_spend: bool,
+) -> SettleGate {
+    if phase != "window_open" {
+        return SettleGate::SkipPhase;
+    }
+    if !oracle_ready {
+        return SettleGate::SkipOracleNotReady;
+    }
+    if breaker_would_skip == Some(true) {
+        return SettleGate::Attempt { breaker_skip: true };
+    }
+    if below_min_spend {
+        return SettleGate::SkipBelowMinSpend;
+    }
+    SettleGate::Attempt {
+        breaker_skip: false,
+    }
+}
+
+fn recommended_action(
+    phase: &str,
+    oracle_ready: bool,
+    breaker_would_skip: Option<bool>,
+    below_min_spend: bool,
+    oracle_below_target: bool,
+) -> &'static str {
+    match evaluate_settle_gate(phase, oracle_ready, breaker_would_skip, below_min_spend) {
+        SettleGate::Attempt { .. } => "settle",
+        _ if oracle_below_target => "grow_oracle",
+        _ => "wait",
+    }
+}
+
 async fn build_status<P: Provider>(
     provider: &P,
     engine: Address,
@@ -542,14 +608,13 @@ async fn build_status<P: Provider>(
     }
 
     let desired = quote_tsea_out;
-    let recommended_action =
-        if epoch.phase == "window_open" && !below_min_spend && twap.oracle_ready {
-            "settle"
-        } else if slot.observation_cardinality_next < target_cardinality {
-            "grow_oracle"
-        } else {
-            "wait"
-        };
+    let recommended = recommended_action(
+        &epoch.phase,
+        twap.oracle_ready,
+        twap.breaker_would_skip,
+        below_min_spend,
+        slot.observation_cardinality_next < target_cardinality,
+    );
 
     Ok(StatusReport {
         chain_id,
@@ -596,7 +661,7 @@ async fn build_status<P: Provider>(
             tick: slot.tick,
         },
         twap,
-        recommended_action: recommended_action.into(),
+        recommended_action: recommended.into(),
     })
 }
 
@@ -616,15 +681,39 @@ async fn gas_price_with_buffer<P: Provider>(provider: &P) -> Result<u128> {
     Ok(gas_price.saturating_mul(12) / 10)
 }
 
-async fn send_and_wait<P: Provider>(provider: &P, tx: TransactionRequest) -> Result<TxOutcome> {
+fn receipt_timeout(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.max(1))
+}
+
+/// Await a receipt future with a hard timeout. Transport errors and timeouts become `anyhow`
+/// errors that callers can log and retry without waiting forever.
+async fn await_receipt<F, T, E>(fut: F, timeout: Duration, tx_hash: &str) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(receipt)) => Ok(receipt),
+        Ok(Err(err)) => Err(anyhow!("waiting for receipt failed: {err}")),
+        Err(_) => bail!(
+            "timed out after {timeout:?} waiting for receipt of {tx_hash}; the transaction may still be mined"
+        ),
+    }
+}
+
+async fn send_and_wait<P: Provider>(
+    provider: &P,
+    tx: TransactionRequest,
+    timeout: Duration,
+) -> Result<TxOutcome> {
     let pending = provider
         .send_transaction(tx)
         .await
         .context("send_transaction failed")?;
-    let receipt = pending
-        .get_receipt()
+    let sent_hash = format!("{:#x}", pending.tx_hash());
+    let receipt = await_receipt(pending.get_receipt(), timeout, &sent_hash)
         .await
-        .context("waiting for receipt failed")?;
+        .with_context(|| format!("transaction {sent_hash}"))?;
     let gas_used = receipt
         .gas_used
         .to_string()
@@ -648,47 +737,63 @@ fn settle_tx(engine: Address, from: Option<Address>) -> TransactionRequest {
     tx
 }
 
+fn empty_settle_outcome(
+    action: &str,
+    reason: Option<String>,
+    error: Option<String>,
+) -> SettleOutcome {
+    SettleOutcome {
+        action: action.into(),
+        reason,
+        tx_hash: None,
+        block_number: None,
+        gas_used: None,
+        gas_estimate: None,
+        error,
+    }
+}
+
 async fn try_settle<P: Provider>(
     provider: &P,
     engine: Address,
     target_cardinality: u16,
     dry_run: bool,
     from: Option<Address>,
+    receipt_timeout: Duration,
 ) -> Result<SettleOutcome> {
     let report = build_status(provider, engine, target_cardinality).await?;
-    if report.epoch.phase != "window_open" {
-        return Ok(SettleOutcome {
-            action: "skip".into(),
-            reason: Some(report.epoch.phase),
-            tx_hash: None,
-            block_number: None,
-            gas_used: None,
-            gas_estimate: None,
-            error: None,
-        });
-    }
-    if report.spend.below_min_spend {
-        return Ok(SettleOutcome {
-            action: "skip".into(),
-            reason: Some("below_min_spend".into()),
-            tx_hash: None,
-            block_number: None,
-            gas_used: None,
-            gas_estimate: None,
-            error: None,
-        });
-    }
-    if !report.twap.oracle_ready {
-        return Ok(SettleOutcome {
-            action: "skip".into(),
-            reason: Some("oracle_not_ready".into()),
-            tx_hash: None,
-            block_number: None,
-            gas_used: None,
-            gas_estimate: None,
-            error: report.twap.error,
-        });
-    }
+    let breaker_skip = match evaluate_settle_gate(
+        &report.epoch.phase,
+        report.twap.oracle_ready,
+        report.twap.breaker_would_skip,
+        report.spend.below_min_spend,
+    ) {
+        SettleGate::SkipPhase => {
+            return Ok(empty_settle_outcome("skip", Some(report.epoch.phase), None));
+        }
+        SettleGate::SkipOracleNotReady => {
+            return Ok(empty_settle_outcome(
+                "skip",
+                Some("oracle_not_ready".into()),
+                report.twap.error,
+            ));
+        }
+        SettleGate::SkipBelowMinSpend => {
+            return Ok(empty_settle_outcome(
+                "skip",
+                Some("below_min_spend".into()),
+                None,
+            ));
+        }
+        SettleGate::Attempt { breaker_skip } => breaker_skip,
+    };
+    // A terminal breaker skip is sent even below minSpend; tag the outcome so operators can tell
+    // this settleEpoch() only finalizes the epoch and refreshes the TWAP baseline.
+    let breaker_reason = if breaker_skip {
+        Some("circuit_breaker_skip".to_string())
+    } else {
+        None
+    };
 
     let mut tx = settle_tx(engine, from);
     if let Err(err) = provider.call(tx.clone()).await {
@@ -732,7 +837,7 @@ async fn try_settle<P: Provider>(
     if dry_run {
         return Ok(SettleOutcome {
             action: "would_settle".into(),
-            reason: None,
+            reason: breaker_reason,
             tx_hash: None,
             block_number: None,
             gas_used: None,
@@ -750,7 +855,7 @@ async fn try_settle<P: Provider>(
         .with_gas_limit(estimate + estimate / 5)
         .with_gas_price(gas_price)
         .with_chain_id(chain_id);
-    let outcome = send_and_wait(provider, tx).await?;
+    let outcome = send_and_wait(provider, tx, receipt_timeout).await?;
     Ok(SettleOutcome {
         action: if outcome.success {
             "settled"
@@ -758,7 +863,7 @@ async fn try_settle<P: Provider>(
             "reverted"
         }
         .into(),
-        reason: None,
+        reason: breaker_reason,
         tx_hash: Some(outcome.tx_hash),
         block_number: outcome.block_number,
         gas_used: Some(outcome.gas_used.to_string()),
@@ -840,6 +945,7 @@ async fn grow_oracle_to_target<P: Provider>(
     plan: &GrowPlan,
     dry_run: bool,
     from: Option<Address>,
+    receipt_timeout: Duration,
 ) -> Result<()> {
     let GrowPlan {
         target,
@@ -901,7 +1007,7 @@ async fn grow_oracle_to_target<P: Provider>(
             .with_gas_limit(est + est / 5)
             .with_gas_price(gas_price)
             .with_chain_id(chain_id);
-        let outcome = send_and_wait(provider, tx).await?;
+        let outcome = send_and_wait(provider, tx, receipt_timeout).await?;
         sent += 1;
         println!(
             "{}",
@@ -981,11 +1087,12 @@ async fn cmd_grow_oracle(cli: &Cli, args: &GrowArgs) -> Result<()> {
         max_gas: args.max_gas,
         max_chunks: args.max_chunks,
     };
+    let timeout = receipt_timeout(cli.receipt_timeout_seconds);
     if args.dry_run {
         let provider =
             ProviderBuilder::new().connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
         let pool = resolve_pool(&provider, cli).await?;
-        grow_oracle_to_target(&provider, pool, &plan, true, None).await
+        grow_oracle_to_target(&provider, pool, &plan, true, None, timeout).await
     } else {
         let signer = load_signer()?;
         let from = signer.address();
@@ -993,7 +1100,7 @@ async fn cmd_grow_oracle(cli: &Cli, args: &GrowArgs) -> Result<()> {
             .wallet(signer)
             .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
         let pool = resolve_pool(&provider, cli).await?;
-        grow_oracle_to_target(&provider, pool, &plan, false, Some(from)).await
+        grow_oracle_to_target(&provider, pool, &plan, false, Some(from), timeout).await
     }
 }
 
@@ -1008,17 +1115,18 @@ struct GrowArgs {
 
 async fn cmd_settle(cli: &Cli, dry_run: bool) -> Result<()> {
     let engine = resolve_engine(cli).await?;
+    let timeout = receipt_timeout(cli.receipt_timeout_seconds);
     let outcome = if dry_run {
         let provider =
             ProviderBuilder::new().connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
-        try_settle(&provider, engine, 16_000, true, None).await?
+        try_settle(&provider, engine, 16_000, true, None, timeout).await?
     } else {
         let signer = load_signer()?;
         let from = signer.address();
         let provider = ProviderBuilder::new()
             .wallet(signer)
             .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
-        try_settle(&provider, engine, 16_000, false, Some(from)).await?
+        try_settle(&provider, engine, 16_000, false, Some(from), timeout).await?
     };
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     if outcome.action == "reverted" {
@@ -1028,6 +1136,171 @@ async fn cmd_settle(cli: &Cli, dry_run: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Poll/retry timing for `run`: normal cycles wait `poll_seconds`; consecutive failed iterations
+/// wait `poll_seconds * 2^(failures-1)`, capped at `max_backoff_seconds`.
+#[derive(Debug, Clone, Copy)]
+struct BackoffPolicy {
+    base_seconds: u64,
+    max_seconds: u64,
+}
+
+impl BackoffPolicy {
+    fn new(base_seconds: u64, max_seconds: u64) -> Self {
+        let base = base_seconds.max(1);
+        Self {
+            base_seconds: base,
+            max_seconds: max_seconds.max(base),
+        }
+    }
+
+    fn poll_delay(&self) -> Duration {
+        Duration::from_secs(self.base_seconds)
+    }
+
+    fn failure_delay(&self, consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(16);
+        let factor = 1u64 << shift;
+        Duration::from_secs(
+            self.base_seconds
+                .saturating_mul(factor)
+                .min(self.max_seconds),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CycleControl {
+    Continue,
+    Stop,
+}
+
+/// Run `cycle` until it returns `Stop`, or `--once` completes one successful cycle (or, with
+/// `--once`, returns the first error). Without `--once`, iteration errors are logged as JSON and
+/// retried with bounded exponential backoff instead of terminating the process; the failure
+/// counter resets after any successful cycle.
+async fn run_resilient_loop<F, Fut>(args: &RunArgs, mut cycle: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<CycleControl>>,
+{
+    let policy = BackoffPolicy::new(args.poll_seconds, args.max_backoff_seconds);
+    let mut consecutive_failures: u32 = 0;
+    loop {
+        match cycle().await {
+            Ok(CycleControl::Stop) => break,
+            Ok(CycleControl::Continue) => {
+                consecutive_failures = 0;
+                if args.once {
+                    break;
+                }
+                tokio::time::sleep(policy.poll_delay()).await;
+            }
+            Err(err) => {
+                if args.once {
+                    return Err(err);
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let delay = policy.failure_delay(consecutive_failures);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "iteration_error",
+                        "consecutive_failures": consecutive_failures,
+                        "retry_in_seconds": delay.as_secs(),
+                        "error": short_err(&err),
+                    })
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One `run` iteration: read status, attempt settlement when the gate allows it, otherwise grow
+/// one oracle chunk when needed. Any error propagates to `run_resilient_loop`, which logs it and
+/// retries on the next cycle; every iteration starts from fresh chain state.
+async fn run_cycle<P: Provider>(
+    provider: &P,
+    engine: Address,
+    args: &RunArgs,
+    from: Address,
+) -> Result<CycleControl> {
+    let report = build_status(provider, engine, args.target_cardinality).await?;
+    println!("{}", serde_json::to_string(&report)?);
+    let pool: Address = report
+        .pool
+        .parse()
+        .context("invalid pool address in report")?;
+
+    let gate = evaluate_settle_gate(
+        &report.epoch.phase,
+        report.twap.oracle_ready,
+        report.twap.breaker_would_skip,
+        report.spend.below_min_spend,
+    );
+    if matches!(gate, SettleGate::Attempt { .. }) {
+        let outcome = try_settle(
+            provider,
+            engine,
+            args.target_cardinality,
+            false,
+            Some(from),
+            receipt_timeout(args.receipt_timeout_seconds),
+        )
+        .await?;
+        println!("{}", serde_json::to_string(&outcome)?);
+        if outcome.action == "settled" || outcome.action == "reverted" {
+            return Ok(CycleControl::Continue);
+        }
+    }
+
+    if !args.no_oracle && report.oracle.below_target {
+        let (_c, est, desired) = estimate_grow_chunk(
+            provider,
+            pool,
+            report.oracle.observation_cardinality_next,
+            args.target_cardinality,
+            args.chunk,
+            args.max_gas,
+            Some(from),
+        )
+        .await?;
+        let gas_price = gas_price_with_buffer(provider).await?;
+        let chain_id = provider
+            .get_chain_id()
+            .await
+            .context("get_chain_id failed")?;
+        let tx = grow_tx(pool, desired, Some(from))
+            .with_gas_limit(est + est / 5)
+            .with_gas_price(gas_price)
+            .with_chain_id(chain_id);
+        let outcome =
+            send_and_wait(provider, tx, receipt_timeout(args.receipt_timeout_seconds)).await?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "grow_chunk",
+                "from_cardinality_next": report.oracle.observation_cardinality_next,
+                "to_cardinality_next": desired,
+                "gas_estimate": est,
+                "tx_hash": outcome.tx_hash,
+                "block_number": outcome.block_number,
+                "gas_used": outcome.gas_used.to_string(),
+                "success": outcome.success,
+            })
+        );
+        if !outcome.success {
+            bail!(
+                "increaseObservationCardinalityNext reverted: {}",
+                outcome.tx_hash
+            );
+        }
+    }
+
+    Ok(CycleControl::Continue)
 }
 
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<()> {
@@ -1040,89 +1313,12 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<()> {
     let provider = ProviderBuilder::new()
         .wallet(signer)
         .connect_http(cli.rpc_url.parse().context("invalid --rpc-url")?);
-    let log_target = |v: &StatusReport| -> Result<()> {
-        println!("{}", serde_json::to_string(v)?);
-        Ok(())
-    };
-
-    loop {
-        let report = build_status(&provider, engine, args.target_cardinality).await?;
-        log_target(&report)?;
-        let pool: Address = report
-            .pool
-            .parse()
-            .context("invalid pool address in report")?;
-
-        if report.epoch.phase == "window_open"
-            && !report.spend.below_min_spend
-            && report.twap.oracle_ready
-        {
-            let outcome = try_settle(
-                &provider,
-                engine,
-                args.target_cardinality,
-                false,
-                Some(from),
-            )
-            .await?;
-            println!("{}", serde_json::to_string(&outcome)?);
-            if outcome.action == "settled" || outcome.action == "reverted" {
-                if args.once {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(args.poll_seconds.max(1))).await;
-                continue;
-            }
-        }
-
-        if !args.no_oracle && report.oracle.below_target {
-            let (_c, est, desired) = estimate_grow_chunk(
-                &provider,
-                pool,
-                report.oracle.observation_cardinality_next,
-                args.target_cardinality,
-                args.chunk,
-                args.max_gas,
-                Some(from),
-            )
-            .await?;
-            let gas_price = gas_price_with_buffer(&provider).await?;
-            let chain_id = provider
-                .get_chain_id()
-                .await
-                .context("get_chain_id failed")?;
-            let tx = grow_tx(pool, desired, Some(from))
-                .with_gas_limit(est + est / 5)
-                .with_gas_price(gas_price)
-                .with_chain_id(chain_id);
-            let outcome = send_and_wait(&provider, tx).await?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event": "grow_chunk",
-                    "from_cardinality_next": report.oracle.observation_cardinality_next,
-                    "to_cardinality_next": desired,
-                    "gas_estimate": est,
-                    "tx_hash": outcome.tx_hash,
-                    "block_number": outcome.block_number,
-                    "gas_used": outcome.gas_used.to_string(),
-                    "success": outcome.success,
-                })
-            );
-            if !outcome.success {
-                bail!(
-                    "increaseObservationCardinalityNext reverted: {}",
-                    outcome.tx_hash
-                );
-            }
-        }
-
-        if args.once {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(args.poll_seconds.max(1))).await;
-    }
-    Ok(())
+    let provider_ref = &provider;
+    run_resilient_loop(args, move || {
+        let provider = provider_ref;
+        async move { run_cycle(provider, engine, args, from).await }
+    })
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -1131,8 +1327,10 @@ struct RunArgs {
     chunk: u16,
     max_gas: u64,
     poll_seconds: u64,
+    max_backoff_seconds: u64,
     once: bool,
     no_oracle: bool,
+    receipt_timeout_seconds: u64,
 }
 
 async fn run() -> Result<()> {
@@ -1164,6 +1362,7 @@ async fn run() -> Result<()> {
             chunk,
             max_gas,
             poll_seconds,
+            max_backoff_seconds,
             once,
             no_oracle,
         } => {
@@ -1174,8 +1373,10 @@ async fn run() -> Result<()> {
                     chunk: *chunk,
                     max_gas: *max_gas,
                     poll_seconds: *poll_seconds,
+                    max_backoff_seconds: *max_backoff_seconds,
                     once: *once,
                     no_oracle: *no_oracle,
+                    receipt_timeout_seconds: cli.receipt_timeout_seconds,
                 },
             )
             .await
@@ -1194,6 +1395,278 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn test_run_args(once: bool) -> RunArgs {
+        RunArgs {
+            target_cardinality: 16_000,
+            chunk: 500,
+            max_gas: 20_000_000,
+            poll_seconds: 10,
+            max_backoff_seconds: 300,
+            once,
+            no_oracle: true,
+            receipt_timeout_seconds: 120,
+        }
+    }
+
+    #[test]
+    fn settle_gate_breaker_skip_precedes_below_min_spend() {
+        // Terminal breaker skip must be sent even when the reservoir is below minSpend.
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, Some(true), true),
+            SettleGate::Attempt { breaker_skip: true }
+        );
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, Some(true), false),
+            SettleGate::Attempt { breaker_skip: true }
+        );
+        // Without a breaker trigger, below-minSpend stays retryable and is skipped.
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, Some(false), true),
+            SettleGate::SkipBelowMinSpend
+        );
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, None, true),
+            SettleGate::SkipBelowMinSpend
+        );
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, Some(false), false),
+            SettleGate::Attempt {
+                breaker_skip: false
+            }
+        );
+        // TWAP is required to evaluate the breaker at all.
+        assert_eq!(
+            evaluate_settle_gate("window_open", false, Some(true), true),
+            SettleGate::SkipOracleNotReady
+        );
+        // Non-open phases are never settled, even if a breaker flag were somehow set.
+        assert_eq!(
+            evaluate_settle_gate("expired", true, Some(true), true),
+            SettleGate::SkipPhase
+        );
+        assert_eq!(
+            evaluate_settle_gate("nothing_to_settle", true, Some(true), false),
+            SettleGate::SkipPhase
+        );
+    }
+
+    #[test]
+    fn recommended_action_follows_settle_gate() {
+        // Breaker skip + below minSpend + oracle still below target: settle wins (terminal).
+        assert_eq!(
+            recommended_action("window_open", true, Some(true), true, true),
+            "settle"
+        );
+        // Below minSpend without breaker: do not settle; grow oracle if below target, else wait.
+        assert_eq!(
+            recommended_action("window_open", true, Some(false), true, true),
+            "grow_oracle"
+        );
+        assert_eq!(
+            recommended_action("window_open", true, Some(false), true, false),
+            "wait"
+        );
+        // Normal settle conditions.
+        assert_eq!(
+            recommended_action("window_open", true, Some(false), false, true),
+            "settle"
+        );
+        // Oracle not ready and outside the window: only oracle growth remains actionable.
+        assert_eq!(
+            recommended_action("window_open", false, None, false, true),
+            "grow_oracle"
+        );
+        assert_eq!(
+            recommended_action("too_early", false, None, false, false),
+            "wait"
+        );
+    }
+
+    #[test]
+    fn backoff_policy_is_exponential_and_bounded() {
+        let p = BackoffPolicy::new(10, 300);
+        assert_eq!(p.poll_delay(), Duration::from_secs(10));
+        assert_eq!(p.failure_delay(1), Duration::from_secs(10));
+        assert_eq!(p.failure_delay(2), Duration::from_secs(20));
+        assert_eq!(p.failure_delay(3), Duration::from_secs(40));
+        assert_eq!(p.failure_delay(4), Duration::from_secs(80));
+        assert_eq!(p.failure_delay(5), Duration::from_secs(160));
+        assert_eq!(p.failure_delay(6), Duration::from_secs(300));
+        assert_eq!(p.failure_delay(u32::MAX), Duration::from_secs(300));
+
+        // Zero/invalid inputs fall back to a 1s base and never drop below it.
+        let p = BackoffPolicy::new(0, 0);
+        assert_eq!(p.poll_delay(), Duration::from_secs(1));
+        assert_eq!(p.failure_delay(1), Duration::from_secs(1));
+        assert_eq!(p.failure_delay(9), Duration::from_secs(1));
+
+        // A cap below the base is raised to the base.
+        let p = BackoffPolicy::new(500, 60);
+        assert_eq!(p.failure_delay(1), Duration::from_secs(500));
+        assert_eq!(p.failure_delay(4), Duration::from_secs(500));
+    }
+
+    #[tokio::test]
+    async fn await_receipt_times_out_with_tx_hash() {
+        let pending = std::future::pending::<std::result::Result<u64, String>>();
+        let err = await_receipt(pending, Duration::from_millis(20), "0xabc")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("timed out after 20ms"), "{msg}");
+        assert!(msg.contains("0xabc"), "{msg}");
+        assert!(msg.contains("may still be mined"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn await_receipt_returns_value_or_transport_error() {
+        let ok = await_receipt(
+            async { Ok::<u64, String>(7) },
+            Duration::from_secs(1),
+            "0x1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, 7);
+
+        let err = await_receipt(
+            async { Err::<u64, String>("rpc down".into()) },
+            Duration::from_secs(1),
+            "0x2",
+        )
+        .await
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("waiting for receipt failed: rpc down"));
+    }
+
+    #[test]
+    fn receipt_timeout_clamps_to_one_second() {
+        assert_eq!(receipt_timeout(0), Duration::from_secs(1));
+        assert_eq!(receipt_timeout(1), Duration::from_secs(1));
+        assert_eq!(receipt_timeout(120), Duration::from_secs(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resilient_loop_retries_transient_errors_then_recovers() {
+        let args = test_run_args(false);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let counter = attempts.clone();
+        run_resilient_loop(&args, move || {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    Err(anyhow!("transient rpc error {n}"))
+                } else {
+                    Ok(CycleControl::Stop)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        // Failure 1 waits poll (10s), failure 2 waits 20s; the third cycle stops without sleeping.
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resilient_loop_caps_backoff_and_resets_after_success() {
+        let mut args = test_run_args(false);
+        args.poll_seconds = 10;
+        args.max_backoff_seconds = 25;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let counter = attempts.clone();
+        // fail, fail, fail, succeed (wait poll), fail, succeed -> stop.
+        let script = [false, false, false, true, false, true];
+        run_resilient_loop(&args, move || {
+            let counter = counter.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if script[n] {
+                    if n == script.len() - 1 {
+                        Ok(CycleControl::Stop)
+                    } else {
+                        Ok(CycleControl::Continue)
+                    }
+                } else {
+                    Err(anyhow!("rpc error at attempt {}", n + 1))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+        // Delays: 10 + 20 + 25 (capped from 40) + 10 (success poll) + 10 (failures reset) = 75s.
+        assert_eq!(started.elapsed(), Duration::from_secs(75));
+    }
+
+    #[tokio::test]
+    async fn resilient_loop_once_success_stops_and_once_error_returns() {
+        let ok_args = test_run_args(true);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        run_resilient_loop(&ok_args, move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(CycleControl::Continue)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let err_args = test_run_args(true);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let err = run_resilient_loop(&err_args, move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err::<CycleControl, _>(anyhow!("rpc unavailable"))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("rpc unavailable"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cli_parses_receipt_timeout_and_backoff_flags() {
+        let cli = Cli::try_parse_from([
+            "tideseal-keeper",
+            "--engine",
+            "0x0000000000000000000000000000000000000001",
+            "--receipt-timeout-seconds",
+            "45",
+            "run",
+            "--poll-seconds",
+            "5",
+            "--max-backoff-seconds",
+            "90",
+        ])
+        .unwrap();
+        assert_eq!(cli.receipt_timeout_seconds, 45);
+        let Commands::Run {
+            poll_seconds,
+            max_backoff_seconds,
+            ..
+        } = cli.command
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(poll_seconds, 5);
+        assert_eq!(max_backoff_seconds, 90);
+        assert_eq!(test_run_args(false).receipt_timeout_seconds, 120);
+    }
 
     #[test]
     fn epoch_phases() {
