@@ -1058,8 +1058,8 @@ mod tests {
         assert_eq!(redeem_tranche_vested(t13, 13, 73).unwrap(), t13);
         assert_eq!(redeem_tranche_vested(t13, 13, 120).unwrap(), t13);
 
-        // Exercise at m60 (1,000,000 TSEA): zero through m72, first non-zero at m73 (k=13),
-        // 36/48 at m96, 47/48 at m119, fully vested at m120 (k=60) and thereafter.
+        // Exercise at m60 (1,000,000 TSEA): zero through m72, first non-zero at m73 (k=13,
+        // 1/48), 24/48 (50%) at m96 (k=36), 47/48 at m119 (k=59), fully vested at m120 (k=60).
         let t60 = parse_tokens("1000000").unwrap();
         assert_eq!(redeem_tranche_vested(t60, 60, 60).unwrap(), 0);
         assert_eq!(redeem_tranche_vested(t60, 60, 72).unwrap(), 0);
@@ -1069,7 +1069,7 @@ mod tests {
         );
         assert_eq!(
             redeem_tranche_vested(t60, 60, 96).unwrap(),
-            parse_tokens("750000").unwrap()
+            parse_tokens("500000").unwrap()
         );
         assert_eq!(
             redeem_tranche_vested(t60, 60, 119).unwrap(),

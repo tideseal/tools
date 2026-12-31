@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn schedule_tranche_vesting_m60_first_claim_m73_full_m120() {
         // Exercise 1,000,000 TSEA at m60 (final exercise month): zero through m72,
-        // first claim m73, 75% at m96, full at m120.
+        // first claim m73 (k=13, 1/48), 50% at m96 (k=36, 24/48), full at m120 (k=60).
         let mut input = sample_schedule();
         input.redeem_exercised = "1000000".into();
         input.redeem_exercise_month = Some(60);
@@ -743,7 +743,7 @@ mod tests {
         let out96 = schedule_report(&at_month(input.clone(), 96)).unwrap();
         assert_eq!(out96["redeem_tranches"][0]["months_since_exercise"], 36);
         assert_eq!(out96["redeem_tranches"][0]["vest_numerator_over_48"], 24);
-        assert_eq!(out96["redeem_entitlement_tokens"], "750000");
+        assert_eq!(out96["redeem_entitlement_tokens"], "500000");
         assert_eq!(out96["redeem_tranches"][0]["fully_vested"], false);
 
         let out119 = schedule_report(&at_month(input.clone(), 119)).unwrap();
