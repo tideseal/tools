@@ -4,9 +4,29 @@
 
 # TIDESEAL Tools (Rust)
 
+<p>
+  <a href="https://github.com/tideseal/tools/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/tideseal/tools/ci.yml?branch=main&label=CI"></a>
+  <img alt="status" src="https://img.shields.io/badge/status-pre--launch%20%C2%B7%20Gate%200-orange">
+  <img alt="audit" src="https://img.shields.io/badge/independent%20audit-not%20yet%20done-red">
+</p>
+
 Off-chain tooling for **TIDESEAL ($TSEA)**. The on-chain contracts are Solidity on BNB Chain (EVM); this workspace holds Rust code for deterministic math, chain automation, and Tide Report generation.
 
-> Status: pre-audit, not deployed; no TSEA token exists on mainnet yet. Nothing here is financial advice.
+> **Status: Gate 0 — pre-launch, pre-audit, not deployed; no TSEA token exists on mainnet yet.** Nothing here is financial advice. License: `tideseal-core` is GPL-2.0-or-later (TickMath port); other crates are MIT unless noted — see [License](#license).
+
+## Workspace architecture
+
+```mermaid
+flowchart LR
+    A[tideseal-core<br/>pure math + config + schedule + BP1<br/>GPL-2.0-or-later] --> B[tideseal-cli<br/>bootstrap-config / schedule / bp1]
+    A --> C[tideseal-keeper<br/>oracle growth + settle + status]
+    A --> D[tideseal-report<br/>Tide Report JSON]
+    C -->|public BSC RPC / read-only| P[Pancake v3 pool + TIDESEAL contracts]
+    C -->|TIDESEAL_KEEPER_KEY env only| P
+    D -->|read-only JSON| S[Static Tide Report site]
+```
+
+Design rules: deterministic BigInt/wei math, no private key in flags/files/logs (keeper reads `TIDESEAL_KEEPER_KEY` from env), read-only paths need no key, JSON output for machines, and deliberate mirroring of Solidity rounding/branches (see tests and kernel comments). Keeper mirrors the on-chain TWAP clamp (`tickLower`/`tickUpper`), breaker ordering, and quote high-ratio branch; it is liveness tooling only — anyone can call the contracts directly.
 
 ## Why Rust here
 
