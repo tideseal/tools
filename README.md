@@ -23,7 +23,7 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 
 Tests: 10 in `tideseal-core`, 2 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
 
-Known gap (31 Dec 2026): the founder-schedule helpers in `tideseal-core` (`redeem_unlock_numerator`, `redeem_entitlement`, `commitment_claimable`) and the `tideseal-cli schedule` output still encode the pre-v1.4 locks: 48-month Redeem vesting after the 12-month cliff (fully vested at month 60) and a month-24 Commitment claim. Spec v1.4 E1 and the contracts use 60-month vesting (fully vested at month 72) and a month-36 Commitment claim, and the CLI `--redeem-remaining` default is still 30,000,000 instead of 10,000,000. Ticks, Bootstrap parameters, BP1, and BurnEngine quote math match the v1.4 contracts. The schedule helpers need a code fix before the audit freeze.
+Founder schedule (spec v1.4 / E1, mirrors `FounderPool` and `FounderLock`): Redeem vests with a 12-month cliff plus 60 linear months, `V(m) = 0` for `m <= 12`, `(m - 12) / 60` for `12 < m < 72`, and `1` for `m >= 72` (fully vested at month 72). Commitment is claimable and transferable only from month 36. Initial buckets are 10,000,000 Redeem and 20,000,000 Commitment. `tideseal-cli schedule` defaults `--redeem-remaining` to `10000000`, reports `redeem_unlock_numerator_over_60`, and marks `commitment_transferable` true only from month 36.
 
 ## Usage
 

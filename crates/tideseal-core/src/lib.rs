@@ -11,7 +11,8 @@
 //! - [`bootstrap_params`]: tick range, initial `sqrtPriceX96` and redeem strike price
 //!   from FDV targets and a BNB/USD snapshot.
 //! - [`month_index`], [`redeem_quota`], [`redeem_cost`], [`redeem_entitlement`],
-//!   [`commitment_claimable`]: founder pool schedule helpers.
+//!   [`commitment_claimable`]: founder pool schedule helpers (spec v1.4 / E1: Redeem cliff 12 +
+//!   linear 60 months, fully vested at month 72; Commitment claimable from month 36).
 //! - [`bp1_burn`]: FounderPool pro-rata burn (BP1) math.
 //! - [`mean_tick`], [`quote_at_tick`], [`tide_engine_quote`]: BurnEngine TWAP mean tick and
 //!   exact-output quote math.
@@ -25,9 +26,12 @@ use serde::{Deserialize, Serialize};
 pub const MAX_TICK: i32 = 887_272;
 pub const MAX_MONTHS: u64 = 120;
 pub const MONTH_SECS: u64 = 30 * 24 * 60 * 60;
+/// Full months after launch through which Redeem vesting is still zero (FounderLock.CLIFF_MONTHS).
 pub const REDEEM_CLIFF_MONTHS: u64 = 12;
-pub const REDEEM_VEST_MONTHS: u64 = 48;
-pub const COMMITMENT_LOCK_MONTHS: u64 = 24;
+/// Linear Redeem vesting length after the cliff (FounderLock.VEST_MONTHS): fully vested at month 72.
+pub const REDEEM_VEST_MONTHS: u64 = 60;
+/// Commitment tranches become claimable and transferable from this month (FounderLock.COMMITMENT_LOCK_MONTHS).
+pub const COMMITMENT_LOCK_MONTHS: u64 = 36;
 pub const BPS: u128 = 10_000;
 pub const WAD: u128 = 1_000_000_000_000_000_000;
 /// PancakeSwap v3 pool fee tier 2500 = 0.25%, expressed in bps.
@@ -311,7 +315,8 @@ pub fn redeem_cost(tokens_wei: u128, strike_per_token_wei: u128) -> Result<u128,
         .ok_or_else(|| "redeem cost overflow".to_string())
 }
 
-/// Redeem unlock numerator over 48: 0 until month 12, then 1..48 for months 13..60, 48 afterwards.
+/// Redeem unlock numerator over 60, matching `FounderLock.redeemUnlockNumerator`: 0 through month
+/// 12 inclusive, 1..59 for months 13..71, and 60 from month 72 onward (fully vested).
 pub fn redeem_unlock_numerator(month: u64) -> u64 {
     if month <= REDEEM_CLIFF_MONTHS {
         0
@@ -322,7 +327,8 @@ pub fn redeem_unlock_numerator(month: u64) -> u64 {
     }
 }
 
-/// Redeem entitlement in token wei: total * numerator / 48.
+/// Redeem entitlement in token wei: `floor(total * numerator / 60)`, matching
+/// `FounderLock.redeemEntitlement`.
 pub fn redeem_entitlement(redeem_total: u128, month: u64) -> u128 {
     let num = redeem_unlock_numerator(month) as u128;
     (BigUint::from(redeem_total) * BigUint::from(num) / BigUint::from(REDEEM_VEST_MONTHS))
@@ -330,7 +336,8 @@ pub fn redeem_entitlement(redeem_total: u128, month: u64) -> u128 {
         .unwrap_or(0)
 }
 
-/// Commitment claimable: zero before month 24, then vested - claimed.
+/// Commitment claimable: zero before month 36, then `vested - claimed`, matching
+/// `FounderLock.claimableCommitment`.
 pub fn commitment_claimable(commitment_vested: u128, commitment_claimed: u128, month: u64) -> u128 {
     if month < COMMITMENT_LOCK_MONTHS {
         0
@@ -588,59 +595,117 @@ mod tests {
         assert_eq!(month_index(1000, 1000 + MONTH_SECS), 1);
         assert_eq!(month_index(1000, 1000 + 200 * MONTH_SECS), 120);
 
-        let t0 = parse_tokens("30000000").unwrap();
-        assert_eq!(redeem_quota(t0, 0), parse_tokens("250000").unwrap());
+        // v1.4 Opsi B: the initial Redeem bucket is 10,000,000 TSEA.
+        let t0 = parse_tokens("10000000").unwrap();
+        assert_eq!(
+            redeem_quota(t0, 0),
+            parse_tokens("83333.333333333333333333").unwrap()
+        );
         assert_eq!(redeem_quota(t0, 119), t0);
         assert_eq!(redeem_quota(t0, 120), 0);
     }
 
     #[test]
     fn redeem_cost_and_vesting() {
-        let q = parse_tokens("250000").unwrap();
-        let cost = redeem_cost(q, 1_091_703_056_768).unwrap();
-        assert_eq!(format_tokens(cost), "0.272925764192");
+        // Spec v1.4 strike example (FDV $50k at BNB $458, effective tick -160350): 108,751,725,172 wei/TSEA.
+        let strike = 108_751_725_172u128;
+        let full = parse_tokens("10000000").unwrap();
+        // Buying the whole 10,000,000 Redeem bucket costs 1.08751725172 BNB.
+        assert_eq!(
+            format_tokens(redeem_cost(full, strike).unwrap()),
+            "1.08751725172"
+        );
+
+        // Month-0 quota (10,000,000 / 120) costs about 0.00906 BNB at the same strike.
+        let q = redeem_quota(full, 0);
+        let cost = redeem_cost(q, strike).unwrap();
+        assert_eq!(cost, 9_062_643_764_333_333);
+        assert_eq!(format_tokens(cost), "0.009062643764333333");
+
+        // Redeem vesting mirrors FounderLock.redeemUnlockNumerator: 0 through the month-12 cliff,
+        // linear over months 13..71, and fully vested (60/60) from month 72 onward.
+        assert_eq!(redeem_unlock_numerator(0), 0);
         assert_eq!(redeem_unlock_numerator(12), 0);
         assert_eq!(redeem_unlock_numerator(13), 1);
         assert_eq!(redeem_unlock_numerator(24), 12);
+        assert_eq!(redeem_unlock_numerator(36), 24);
         assert_eq!(redeem_unlock_numerator(60), 48);
-        assert_eq!(redeem_unlock_numerator(61), 48);
-        assert_eq!(redeem_entitlement(q, 24), parse_tokens("62500").unwrap());
-        assert_eq!(redeem_entitlement(q, 60), q);
+        assert_eq!(redeem_unlock_numerator(71), 59);
+        assert_eq!(redeem_unlock_numerator(72), 60);
+        assert_eq!(redeem_unlock_numerator(73), 60);
+        assert_eq!(redeem_unlock_numerator(120), 60);
+
+        assert_eq!(redeem_entitlement(full, 12), 0);
         assert_eq!(
-            commitment_claimable(parse_tokens("4000000").unwrap(), 0, 23),
-            0
+            redeem_entitlement(full, 13),
+            parse_tokens("166666.666666666666666666").unwrap()
+        );
+        // Month 24 = 12/60 = 20%; the old month-60 full-vest point is 48/60 = 80% under v1.4.
+        assert_eq!(
+            redeem_entitlement(full, 24),
+            parse_tokens("2000000").unwrap()
         );
         assert_eq!(
-            commitment_claimable(parse_tokens("4000000").unwrap(), 0, 24),
-            parse_tokens("4000000").unwrap()
+            redeem_entitlement(full, 60),
+            parse_tokens("8000000").unwrap()
         );
+        assert_eq!(
+            redeem_entitlement(full, 71),
+            parse_tokens("9833333.333333333333333333").unwrap()
+        );
+        assert_eq!(redeem_entitlement(full, 72), full);
+        assert_eq!(redeem_entitlement(full, 120), full);
+        // Floor rounding matches Solidity integer division.
+        assert_eq!(redeem_entitlement(1, 13), 0);
+        assert_eq!(redeem_entitlement(61, 13), 1);
+        assert_eq!(redeem_entitlement(1, 72), 1);
+
+        // Commitment is claimable/transferable only from month 36 (FounderLock.COMMITMENT_LOCK_MONTHS).
+        let vested = parse_tokens("4000000").unwrap();
+        let claimed = parse_tokens("1000000").unwrap();
+        assert_eq!(commitment_claimable(vested, claimed, 0), 0);
+        assert_eq!(commitment_claimable(vested, claimed, 24), 0);
+        assert_eq!(commitment_claimable(vested, claimed, 35), 0);
+        assert_eq!(
+            commitment_claimable(vested, claimed, 36),
+            parse_tokens("3000000").unwrap()
+        );
+        assert_eq!(
+            commitment_claimable(vested, claimed, 120),
+            parse_tokens("3000000").unwrap()
+        );
+        // Defensive saturation: claimed above vested yields zero rather than underflowing.
+        assert_eq!(commitment_claimable(claimed, vested, 36), 0);
     }
 
     #[test]
-    fn bp1_matches_solidity_test_example() {
+    fn bp1_matches_v14_spec_example() {
+        // Spec v1.4 section 7.3 valid example: m = 12, no exercise, 12 Commitment tranches vested.
+        // S = 1,000,000,000; T = 10,000,000; K = 18,000,000; P = 28,000,000; B = 5,000,000.
         let supply = parse_tokens("1000000000").unwrap();
-        let pool = parse_tokens("48000000").unwrap();
-        let redeem = parse_tokens("30000000").unwrap();
+        let pool = parse_tokens("28000000").unwrap();
+        let redeem = parse_tokens("10000000").unwrap();
         let commitment = parse_tokens("18000000").unwrap();
         let burned = parse_tokens("5000000").unwrap();
 
         let r = bp1_burn(supply, pool, redeem, commitment, burned).unwrap();
-        assert_eq!(r.x, "252100840336134453781512");
-        assert_eq!(r.x_redeem, "157563025210084033613445");
-        assert_eq!(r.x_commitment, "94537815126050420168067");
-        assert_eq!(r.pool_after, "47747899159663865546218488");
-        assert_eq!(r.supply_after, "994747899159663865546218488");
+        assert_eq!(r.x, "144032921810699588477366");
+        assert_eq!(r.x_redeem, "51440329218106995884773");
+        assert_eq!(r.x_commitment, "92592592592592592592593");
+        assert_eq!(r.redeem_remaining_after, "9948559670781893004115227");
+        assert_eq!(r.commitment_unvested_after, "17907407407407407407407407");
+        assert_eq!(r.pool_after, "27855967078189300411522634");
+        assert_eq!(r.supply_after, "994855967078189300411522634");
         // Bp1Result fields are raw wei strings (not human token amounts).
         assert_eq!(
             r.redeem_remaining_after.parse::<u128>().unwrap(),
             redeem - r.x_redeem.parse::<u128>().unwrap()
         );
-        assert_eq!(r.redeem_remaining_after, "29842436974789915966386555");
     }
 
     #[test]
     fn tokens_roundtrip() {
-        assert_eq!(format_tokens(parse_tokens("30000000").unwrap()), "30000000");
+        assert_eq!(format_tokens(parse_tokens("10000000").unwrap()), "10000000");
         assert_eq!(
             format_tokens(parse_tokens("0.000000000000000001").unwrap()),
             "0.000000000000000001"

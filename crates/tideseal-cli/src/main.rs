@@ -5,7 +5,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use tideseal_core::{
     bootstrap_params, bp1_burn, commitment_claimable, format_tokens, month_index, parse_tokens,
-    redeem_cost, redeem_entitlement, redeem_quota, redeem_unlock_numerator,
+    redeem_cost, redeem_entitlement, redeem_quota, redeem_unlock_numerator, COMMITMENT_LOCK_MONTHS,
+    MAX_MONTHS,
 };
 
 #[derive(Parser, Debug)]
@@ -56,8 +57,8 @@ enum Commands {
         /// Current timestamp (unix seconds).
         #[arg(long)]
         now: u64,
-        /// Remaining Redeem bucket in TSEA (human units, up to 18 decimals).
-        #[arg(long, default_value = "30000000")]
+        /// Remaining Redeem bucket in TSEA (human units, up to 18 decimals; v1.4 initial bucket is 10,000,000).
+        #[arg(long, default_value = "10000000")]
         redeem_remaining: String,
         /// Cumulative Redeem tokens exercised (for vesting entitlement).
         #[arg(long, default_value = "0")]
@@ -71,7 +72,7 @@ enum Commands {
         /// Commitment tokens already claimed.
         #[arg(long, default_value = "0")]
         commitment_claimed: String,
-        /// Optional strike price in BNB wei per 1 whole TSEA (e.g. 1091703056768).
+        /// Optional strike price in BNB wei per 1 whole TSEA (e.g. 108751725172).
         #[arg(long)]
         strike_per_token_wei: Option<u128>,
     },
@@ -147,15 +148,15 @@ fn run() -> Result<(), String> {
 
             let out = json!({
                 "month": month,
-                "window_closed": month >= 120,
+                "window_closed": month >= MAX_MONTHS,
                 "redeem_quota_tokens": format_tokens(quota),
                 "redeem_quota_wei": quota.to_string(),
                 "redeem_quota_cost": cost,
-                "redeem_unlock_numerator_over_48": redeem_unlock_numerator(month),
+                "redeem_unlock_numerator_over_60": redeem_unlock_numerator(month),
                 "redeem_entitlement_tokens": format_tokens(entitlement),
                 "redeem_claimable_tokens": format_tokens(claimable_redeem),
                 "commitment_claimable_tokens": format_tokens(claimable_commitment),
-                "commitment_transferable": month >= 24,
+                "commitment_transferable": month >= COMMITMENT_LOCK_MONTHS,
             });
             println!(
                 "{}",
