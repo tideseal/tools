@@ -1034,8 +1034,8 @@ mod tests {
         assert_eq!(redeem_tranche_vest_numerator(120), 48);
 
         // Exercise at m13 (96,000 TSEA; within the 104,166.666... m13 eligibility):
-        // zero through m25, first non-zero at m26 (k=13), 47/48 at m72 (k=59),
-        // fully vested at m73 (k=60) and thereafter.
+        // zero through m25, first non-zero at m26 (k=13, 1/48), 35/48 at m60 (k=47),
+        // 47/48 at m72 (k=59), fully vested at m73 (k=60) and thereafter.
         let t13 = parse_tokens("96000").unwrap();
         assert_eq!(redeem_tranche_vested(t13, 13, 13).unwrap(), 0);
         assert_eq!(redeem_tranche_vested(t13, 13, 25).unwrap(), 0);
@@ -1049,7 +1049,7 @@ mod tests {
         );
         assert_eq!(
             redeem_tranche_vested(t13, 13, 60).unwrap(),
-            parse_tokens("94000").unwrap()
+            parse_tokens("70000").unwrap()
         );
         assert_eq!(
             redeem_tranche_vested(t13, 13, 72).unwrap(),
@@ -1127,7 +1127,9 @@ mod tests {
         // 29 + 30 wei at k=13: merged floor(59/48) = 1, whereas unmerged floors would be 0.
         assert_eq!(redeem_entitlement(&[(13, 29), (13, 30)], 26).unwrap(), 1);
         assert_eq!(redeem_entitlement(&[(13, 59)], 26).unwrap(), 1);
-        assert_eq!(redeem_entitlement(&[(13, 29), (14, 30)], 27).unwrap(), 0);
+        // Different exercise months are not merged: at m27, 23 wei at m13 (k=14, V=2 ->
+        // floor(46/48)=0) plus 24 wei at m14 (k=13, V=1 -> floor(24/48)=0) stays 0.
+        assert_eq!(redeem_entitlement(&[(13, 23), (14, 24)], 27).unwrap(), 0);
         assert_eq!(redeem_entitlement(&[], 73).unwrap(), 0);
         // A month before an exercise, bad exercise months, and zero amounts are rejected.
         assert!(redeem_entitlement(&[(13, t13)], 12).is_err());
@@ -1181,7 +1183,7 @@ mod tests {
         let claimed = parse_tokens("100000").unwrap();
         assert_eq!(commitment_claimable(total, 0, 36), 0);
         assert_eq!(
-            commitment_claimable(total, 0, 37),
+            commitment_claimable(commitment_vested(total, 37), 0, 37),
             commitment_vested(total, 37)
         );
         assert_eq!(
