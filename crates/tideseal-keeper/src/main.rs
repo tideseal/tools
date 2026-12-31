@@ -1170,27 +1170,21 @@ impl BackoffPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CycleControl {
-    Continue,
-    Stop,
-}
-
-/// Run `cycle` until it returns `Stop`, or `--once` completes one successful cycle (or, with
-/// `--once`, returns the first error). Without `--once`, iteration errors are logged as JSON and
-/// retried with bounded exponential backoff instead of terminating the process; the failure
-/// counter resets after any successful cycle.
+/// Run `cycle` until it returns `Ok(true)` (stop requested), or `--once` completes one successful
+/// cycle (or, with `--once`, returns the first error). Without `--once`, iteration errors are
+/// logged as JSON and retried with bounded exponential backoff instead of terminating the process;
+/// the failure counter resets after any successful cycle.
 async fn run_resilient_loop<F, Fut>(args: &RunArgs, mut cycle: F) -> Result<()>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<CycleControl>>,
+    Fut: std::future::Future<Output = Result<bool>>,
 {
     let policy = BackoffPolicy::new(args.poll_seconds, args.max_backoff_seconds);
     let mut consecutive_failures: u32 = 0;
     loop {
         match cycle().await {
-            Ok(CycleControl::Stop) => break,
-            Ok(CycleControl::Continue) => {
+            Ok(true) => break,
+            Ok(false) => {
                 consecutive_failures = 0;
                 if args.once {
                     break;
@@ -1227,7 +1221,7 @@ async fn run_cycle<P: Provider>(
     engine: Address,
     args: &RunArgs,
     from: Address,
-) -> Result<CycleControl> {
+) -> Result<bool> {
     let report = build_status(provider, engine, args.target_cardinality).await?;
     println!("{}", serde_json::to_string(&report)?);
     let pool: Address = report
@@ -1253,7 +1247,8 @@ async fn run_cycle<P: Provider>(
         .await?;
         println!("{}", serde_json::to_string(&outcome)?);
         if outcome.action == "settled" || outcome.action == "reverted" {
-            return Ok(CycleControl::Continue);
+            // Settlement did terminal work for this cycle; re-read state on the next poll.
+            return Ok(false);
         }
     }
 
@@ -1300,7 +1295,7 @@ async fn run_cycle<P: Provider>(
         }
     }
 
-    Ok(CycleControl::Continue)
+    Ok(false)
 }
 
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<()> {
@@ -1564,7 +1559,7 @@ mod tests {
                 if n <= 2 {
                     Err(anyhow!("transient rpc error {n}"))
                 } else {
-                    Ok(CycleControl::Stop)
+                    Ok(true)
                 }
             }
         })
@@ -1590,11 +1585,7 @@ mod tests {
             async move {
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 if script[n] {
-                    if n == script.len() - 1 {
-                        Ok(CycleControl::Stop)
-                    } else {
-                        Ok(CycleControl::Continue)
-                    }
+                    Ok(n == script.len() - 1)
                 } else {
                     Err(anyhow!("rpc error at attempt {}", n + 1))
                 }
@@ -1616,7 +1607,7 @@ mod tests {
             let counter = counter.clone();
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok(CycleControl::Continue)
+                Ok(false)
             }
         })
         .await
@@ -1630,7 +1621,7 @@ mod tests {
             let counter = counter.clone();
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Err::<CycleControl, _>(anyhow!("rpc unavailable"))
+                Err::<bool, _>(anyhow!("rpc unavailable"))
             }
         })
         .await
