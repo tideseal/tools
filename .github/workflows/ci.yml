@@ -22,9 +22,9 @@ jobs:
         run: cargo test --workspace
       - name: CLI smoke (bootstrap config, $50k example)
         run: |
-          cargo run -q -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0 | tee /tmp/bootstrap.json
+          cargo run -q -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 10000000000 --bnb-usd 458 --token-position token0 | tee /tmp/bootstrap.json
           grep -q '"tick_lower": -160350' /tmp/bootstrap.json
-          grep -q '"tick_upper": -75150' /tmp/bootstrap.json
+          grep -q '"tick_upper": -38250' /tmp/bootstrap.json
           grep -q '"strike_per_token_wei": "108751725172"' /tmp/bootstrap.json
       - name: CLI smoke (S5-flex schedule + BP1 early return)
         run: |

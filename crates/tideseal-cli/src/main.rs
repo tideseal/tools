@@ -38,8 +38,8 @@ enum Commands {
         /// Starting FDV in USD (e.g. 50000 for the launch example at BNB $458).
         #[arg(long)]
         fdv_start_usd: f64,
-        /// FDV at the top of the LP range in USD.
-        #[arg(long, default_value_t = 250_000_000.0)]
+        /// FDV at the top of the LP range in USD (active v1.5 target is $10B).
+        #[arg(long, default_value_t = 10_000_000_000.0)]
         fdv_end_usd: f64,
         /// BNB/USD snapshot used for both pool price and redeem strike.
         #[arg(long)]
@@ -1045,7 +1045,7 @@ mod tests {
         assert_eq!(redeem_exercise_month, Some(13));
         assert!(redeem_tranches.is_empty());
 
-        // Removed v1.4 monthCap flags are no longer accepted.
+        // Removed pre-S5-flex (v1.4) monthCap flags are no longer accepted.
         for old_flag in ["--month-cap", "--month-cap-month", "--exercised-in-month"] {
             let parsed = Cli::try_parse_from([
                 "tideseal", "schedule", "--launch", "1000000", "--now", "1000000", old_flag, "1",

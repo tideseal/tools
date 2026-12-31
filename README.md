@@ -21,9 +21,9 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 | `tideseal-keeper` | Permissionless `alloy` keeper for `BurnEngine.settleEpoch()` and chunked Pancake v3 oracle growth, plus a read-only Tide Report (`status`). |
 | `tideseal-report` | Read-only `alloy` Tide Report JSON generator for a deployed system; outputs `tide-report.json` for a static Cloudflare Pages site (`crates/tideseal-report/site/`). |
 
-Tests: 15 in `tideseal-core`, 11 in `tideseal-cli`, 12 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
+Tests: 17 in `tideseal-core`, 11 in `tideseal-cli`, 15 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`, 45 total).
 
-Founder schedule (tokenomics **S5-flex**, mirrors `FounderPool` and `FounderLock`): the founder pool is 4% of the 1,000,000,000 supply = 40,000,000 TSEA, split **0.5% Redeem (5,000,000 TSEA)** and **3.5% Commitment (35,000,000 TSEA)**; LP is 96% (960,000,000 TSEA). Months are `floor((now - launch) / 30 days)` capped at 120.
+Founder schedule (tokenomics **v1.5 final, S5-flex**, mirrors `FounderPool` and `FounderLock`): the founder pool is 4% of the 1,000,000,000 supply = 40,000,000 TSEA, split **0.5% Redeem (5,000,000 TSEA)** and **3.5% Commitment (35,000,000 TSEA)**; LP is 96% (960,000,000 TSEA). Months are `floor((now - launch) / 30 days)` capped at 120.
 
 - **Redeem exercise window**: months 13..=60 inclusive (m60 is the final exercise month; m<=12 before the cliff, m>=61 closed). Cumulative eligibility is `0` for `m <= 12`, `floor(5,000,000e18 * (m - 12) / 48)` for `m = 13..59`, and `5,000,000e18` for `m >= 60`. There is no per-month expiry: unused eligibility carries forward, cumulative exercised can never exceed eligibility, and `remaining = 5,000,000 - exercised - BP1/expiry burns`. Executable allowance is `min(eligibility - exercised, remaining)` while the window is open.
 - **Expiry**: from month 61 onward all remaining unexercised Redeem is burnable (if never exercised, the full 5,000,000 burns after m60). Commitment is unaffected.
@@ -35,14 +35,14 @@ Founder schedule (tokenomics **S5-flex**, mirrors `FounderPool` and `FounderLock
 
 - Output JSON includes `month`, `redeem_eligibility_*`, `redeem_remaining_*`, `redeem_exercise_window` (`before_cliff`, `open`, `closed`), `redeem_exercise_open`/`redeem_exercise_closed`, `redeem_exercise_allowance_*` and its cost, `redeem_expiry_burnable_*`, per-tranche `redeem_tranches[]` (`exercise_month`, `amount_*`, `months_since_exercise`, `vest_numerator_over_48`, `vested_*`, `fully_vested`), `redeem_entitlement_*`, `redeem_claimable_*`, `commitment_vested_*`, `commitment_claimable_*`, `commitment_transferable`, `commitment_claim_start_month` (37) and `commitment_full_month` (96). `*_tokens` fields are human TSEA; `*_wei` fields are raw wei.
 - Tranche amounts must sum to `--redeem-exercised`; a positive `--redeem-exercised` without either `--redeem-tranche` or `--redeem-exercise-month` is rejected. Tranche months must be 13..=60, cannot be later than the queried month, and cumulative tranches through any exercise month cannot exceed that month's cumulative eligibility (for example, more than 104,166.666... TSEA at m13 is rejected). `exercised + burned` cannot exceed the bucket.
-- The v1.4 `--redeem-remaining`, `--redeem-total`, `--commitment-vested`, `--month-cap`, `--month-cap-month` and `--exercised-in-month` flags were removed: S5-flex replaces the monthly cap snapshot with cumulative eligibility and computes Commitment vesting from the bucket and month. Use git history for the old v1.4 CLI.
+- The pre-S5-flex v1.4 `--redeem-remaining`, `--redeem-total`, `--commitment-vested`, `--month-cap`, `--month-cap-month` and `--exercised-in-month` flags were removed in v1.5: S5-flex replaces the monthly cap snapshot with cumulative eligibility and computes Commitment vesting from the bucket and month. Use git history for the old v1.4 CLI.
 - `bp1` with an empty pool (`--pool 0`) still reports post-burn supply `supply - engine_burned` even though FounderPool's own burn `x` is zero, matching on-chain `FounderPool.onProtocolBurn` early return after `BurnEngine` has already burned.
 
 ## Usage
 
 ```bash
 cargo test --workspace
-cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0
+cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 10000000000 --bnb-usd 458 --token-position token0
 cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000
 # m13 (now = launch + 13 * 30 days = 34696000): window open, eligibility 104,166.666... TSEA, Commitment still locked
 cargo run -p tideseal-cli -- schedule --launch 1000000 --now 34696000 --strike-per-token-wei 108751725172
@@ -79,25 +79,27 @@ cargo run -p tideseal-keeper -- --engine 0xENGINE run --target-cardinality 16000
 Keeper notes:
 - `increaseObservationCardinalityNext` in PancakeSwap v3 writes every new observation slot upfront. Growing to 16,000 cannot fit in one BSC transaction, so the keeper calls it in chunks and auto-shrinks a chunk when `estimate_gas` exceeds `--max-gas` (default 20M).
 - `settleEpoch()` is only sent inside the 30-minute window and only when TWAP is readable. The keeper's settle gate mirrors `BurnEngine.settleEpoch()` ordering: the TWAP circuit breaker is evaluated before the `minSpend` guard. A terminal breaker skip (`breaker_would_skip == true`, i.e. TSEA TWAP rose more than `maxTwapRiseTicks` vs the last finalized tick) is sent even when the WBNB reservoir is below `minSpend`, because on-chain that call finalizes the epoch and updates the TWAP baseline (`lastTseaTick`/`lastTwapSet`). When the breaker is not triggered and spend is below `minSpend`, the keeper reports `skip`/`below_min_spend` and retries later in the same window instead of sending. `status`, `recommended_action` and `run` use the same precedence. `status`/`settle --dry-run` simulate the call first and report `oracle_not_ready` instead of sending a reverting transaction. Settle outcomes triggered by the breaker carry `"reason": "circuit_breaker_skip"`.
+- The keeper mirrors `BurnEngine._clampTick`: it reads `tickLower()`/`tickUpper()` from the engine and clamps the raw TWAP mean tick (`twap.raw_mean_tick`) to `[tickLower, tickUpper]` before normalizing `tsea_tick`, evaluating the breaker, quoting TSEA output (`tide_engine_quote`), and reporting `twap.mean_tick`/`twap.tsea_tick`/`params.tick_lower`/`params.tick_upper`. A clamped breaker skip still takes precedence over `below_min_spend`, so it remains an actionable settle (`Attempt { breaker_skip: true }`, reason `circuit_breaker_skip`).
+- Known limitation (founder-accepted, not fixed in v1.5): a spot push above TWAP can still make exact-output `settleEpoch()` fail closed during the grace window; the epoch then expires without spending and the WBNB reservoir is kept for a later epoch.
 - `run` is resilient to transient RPC problems: every `build_status`, gas estimate, gas-price/chain-id fetch and transaction send is scoped to one iteration. Without `--once`, a failed iteration is logged as `{"event":"iteration_error","consecutive_failures":N,"retry_in_seconds":S,"error":"..."}` and retried after bounded exponential backoff (`poll_seconds * 2^(N-1)`, capped by `--max-backoff-seconds`, default 300s); the failure counter resets after a successful cycle. With `--once`, the first error is returned and the process exits non-zero.
 - Transaction receipts are awaited with a hard timeout (`--receipt-timeout-seconds`, env `TIDESEAL_RECEIPT_TIMEOUT_SECS`, default 120s). A timeout returns an error naming the transaction hash instead of waiting forever; the transaction may still be mined, so `run` re-reads chain state on the next cycle (a later cycle resends only if state still shows work to do).
 - The keeper has no privileges. Any address can run it; a leaked keeper key only wastes that key's gas.
 
-### Example: Bootstrap config (FDV $50k at BNB $458, TSEA = token0)
+### Example: Bootstrap config (FDV $50k–$10B at BNB $458, TSEA = token0)
 
 ```json
 {
   "tick_lower": -160350,
-  "tick_upper": -75150,
+  "tick_upper": -38250,
   "expected_tick": -160350,
   "sqrt_price_x96": "26127488260606905400530315",
   "strike_per_token_wei": "108751725172",
   "effective_fdv_start_usd": 49808.29,
-  "effective_fdv_end_usd": 249635084.13
+  "effective_fdv_end_usd": 9994754659.88
 }
 ```
 
-For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 160350`, `expected_tick = 160350`, `sqrt_price_x96 = 240248954387660391812425877369667`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price. The deployment allocation at 31 Dec 2026 keeps the 4% founder pool under S5-flex: 96% LP (960M), 0.5% Redeem (5M), 3.5% Commitment (35M).
+For TSEA = token1 the same inputs produce `tick_lower = 38250`, `tick_upper = 160350`, `expected_tick = 160350`, `sqrt_price_x96 = 240248954387660391812425877369667`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price. The active v1.5 LP range targets FDV $50k–$10B (token0 `-160350..-38250`, token1 `38250..160350`); launch tick/sqrt/strike and launch FDV $49,808.29 are unchanged, the effective upper FDV is ≈ $9.99475B, and max WBNB at the top is ≈ 46,767 WBNB (≈ $21.42M at BNB $458). The deployment allocation at 31 Dec 2026 keeps the 4% founder pool under S5-flex: 96% LP (960M), 0.5% Redeem (5M), 3.5% Commitment (35M).
 
 ### Tide Report static
 

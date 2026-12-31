@@ -50,6 +50,8 @@ sol! {
     function maxBuyPerEpoch() external view returns (uint256);
     function maxSlippageBps() external view returns (uint256);
     function maxTwapRiseTicks() external view returns (int256);
+    function tickLower() external view returns (int256);
+    function tickUpper() external view returns (int256);
     function tokenIsToken0() external view returns (bool);
     function lastFinalizedEpoch() external view returns (uint256);
     function lastTwapSet() external view returns (bool);
@@ -163,6 +165,8 @@ struct EngineSnapshot {
     max_buy_per_epoch: u128,
     max_slippage_bps: u64,
     max_twap_rise_ticks: i64,
+    tick_lower: i64,
+    tick_upper: i64,
     token_is_token0: bool,
     last_finalized_epoch: u64,
     last_twap_set: bool,
@@ -181,6 +185,8 @@ struct EngineParamsReport {
     max_buy_per_epoch_wei: String,
     max_slippage_bps: u64,
     max_twap_rise_ticks: i64,
+    tick_lower: i64,
+    tick_upper: i64,
     token_is_token0: bool,
 }
 
@@ -228,6 +234,9 @@ struct OracleReport {
 #[derive(Debug, Clone, Serialize)]
 struct TwapReport {
     oracle_ready: bool,
+    /// Arithmetic mean tick straight from `observe()` before LP-range clamping.
+    raw_mean_tick: Option<i64>,
+    /// TWAP mean tick after clamping to `[tickLower, tickUpper]` (the on-chain `meanTick`).
     mean_tick: Option<i64>,
     tsea_tick: Option<i64>,
     breaker_would_skip: Option<bool>,
@@ -342,6 +351,8 @@ async fn read_engine<P: Provider>(provider: &P, engine: Address) -> Result<Engin
     let max_buy_per_epoch = as_u128(read_no_arg!(provider, engine, maxBuyPerEpochCall))?;
     let max_slippage_bps = as_u64(read_no_arg!(provider, engine, maxSlippageBpsCall))?;
     let max_twap_rise_ticks = i256_to_i64(read_no_arg!(provider, engine, maxTwapRiseTicksCall))?;
+    let tick_lower = i256_to_i64(read_no_arg!(provider, engine, tickLowerCall))?;
+    let tick_upper = i256_to_i64(read_no_arg!(provider, engine, tickUpperCall))?;
     let token_is_token0 = read_no_arg!(provider, engine, tokenIsToken0Call);
     let last_finalized_epoch = as_u64(read_no_arg!(provider, engine, lastFinalizedEpochCall))?;
     let last_twap_set = read_no_arg!(provider, engine, lastTwapSetCall);
@@ -362,6 +373,8 @@ async fn read_engine<P: Provider>(provider: &P, engine: Address) -> Result<Engin
         max_buy_per_epoch,
         max_slippage_bps,
         max_twap_rise_ticks,
+        tick_lower,
+        tick_upper,
         token_is_token0,
         last_finalized_epoch,
         last_twap_set,
@@ -488,6 +501,62 @@ fn recommended_action(
     }
 }
 
+/// Mirrors BurnEngine `_clampTick`: clamp a TWAP tick to the single-sided LP range used for
+/// pricing and breaker baselines. Kept as explicit branches to mirror Solidity's ordering.
+#[allow(clippy::manual_clamp)]
+fn clamp_tick(tick: i64, tick_lower: i64, tick_upper: i64) -> i64 {
+    if tick < tick_lower {
+        tick_lower
+    } else if tick > tick_upper {
+        tick_upper
+    } else {
+        tick
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TwapEvaluation {
+    raw_mean_tick: i64,
+    mean_tick: i64,
+    tsea_tick: i64,
+    breaker_would_skip: bool,
+    quote_tsea_out: Option<u128>,
+}
+
+/// Mirrors BurnEngine.settleEpoch() TWAP handling after `_meanTick`: clamp the raw mean tick to
+/// `[tickLower, tickUpper]`, normalize the clamped tick to the TSEA-in-WBNB tick, evaluate the
+/// circuit breaker against the clamped tick, and quote TSEA output at the clamped tick. The
+/// on-chain breaker runs before the `minSpend` check, so a clamped breaker skip stays actionable
+/// even when spend is below `minSpend`.
+fn evaluate_twap(raw_mean_tick: i64, snap: &EngineSnapshot, planned_spend: u128) -> TwapEvaluation {
+    let mean_tick = clamp_tick(raw_mean_tick, snap.tick_lower, snap.tick_upper);
+    let tsea_tick = if snap.token_is_token0 {
+        mean_tick
+    } else {
+        -mean_tick
+    };
+    let breaker_would_skip = snap.last_twap_set
+        && i128::from(tsea_tick) - i128::from(snap.last_tsea_tick)
+            > i128::from(snap.max_twap_rise_ticks);
+    let quote_tsea_out = i32::try_from(mean_tick).ok().and_then(|tick| {
+        tide_engine_quote(
+            tick,
+            planned_spend,
+            snap.token_is_token0,
+            snap.max_buy_per_epoch,
+            u128::from(snap.max_slippage_bps),
+        )
+        .ok()
+    });
+    TwapEvaluation {
+        raw_mean_tick,
+        mean_tick,
+        tsea_tick,
+        breaker_would_skip,
+        quote_tsea_out,
+    }
+}
+
 async fn build_status<P: Provider>(
     provider: &P,
     engine: Address,
@@ -525,6 +594,7 @@ async fn build_status<P: Provider>(
 
     let mut twap = TwapReport {
         oracle_ready: false,
+        raw_mean_tick: None,
         mean_tick: None,
         tsea_tick: None,
         breaker_would_skip: None,
@@ -560,30 +630,17 @@ async fn build_status<P: Provider>(
                                         Some(delta_cum) => {
                                             match mean_tick(delta_cum, snap.twap_window) {
                                                 Ok(mean) => {
-                                                    let tsea_tick = if snap.token_is_token0 {
-                                                        i128::from(mean)
-                                                    } else {
-                                                        -i128::from(mean)
-                                                    };
-                                                    twap.mean_tick = Some(i64::from(mean));
-                                                    twap.tsea_tick = Some(tsea_tick as i64);
-                                                    twap.breaker_would_skip = Some(
-                                                        snap.last_twap_set
-                                                            && tsea_tick
-                                                                - i128::from(snap.last_tsea_tick)
-                                                                > i128::from(
-                                                                    snap.max_twap_rise_ticks,
-                                                                ),
-                                                    );
-                                                    if let Ok(out) = tide_engine_quote(
-                                                        mean,
+                                                    let eval = evaluate_twap(
+                                                        i64::from(mean),
+                                                        &snap,
                                                         planned_spend,
-                                                        snap.token_is_token0,
-                                                        snap.max_buy_per_epoch,
-                                                        u128::from(snap.max_slippage_bps),
-                                                    ) {
-                                                        quote_tsea_out = Some(out);
-                                                    }
+                                                    );
+                                                    twap.raw_mean_tick = Some(eval.raw_mean_tick);
+                                                    twap.mean_tick = Some(eval.mean_tick);
+                                                    twap.tsea_tick = Some(eval.tsea_tick);
+                                                    twap.breaker_would_skip =
+                                                        Some(eval.breaker_would_skip);
+                                                    quote_tsea_out = eval.quote_tsea_out;
                                                     twap.oracle_ready = true;
                                                 }
                                                 Err(e) => twap.error = Some(e),
@@ -634,6 +691,8 @@ async fn build_status<P: Provider>(
             max_buy_per_epoch_wei: snap.max_buy_per_epoch.to_string(),
             max_slippage_bps: snap.max_slippage_bps,
             max_twap_rise_ticks: snap.max_twap_rise_ticks,
+            tick_lower: snap.tick_lower,
+            tick_upper: snap.tick_upper,
             token_is_token0: snap.token_is_token0,
         },
         state: EngineStateReport {
@@ -1404,6 +1463,185 @@ mod tests {
             no_oracle: true,
             receipt_timeout_seconds: 120,
         }
+    }
+
+    fn test_snapshot(
+        token_is_token0: bool,
+        tick_lower: i64,
+        tick_upper: i64,
+        last_twap_set: bool,
+        last_tsea_tick: i64,
+        max_twap_rise_ticks: i64,
+    ) -> EngineSnapshot {
+        EngineSnapshot {
+            pool: Address::ZERO,
+            wbnb: Address::ZERO,
+            start_time: 1_000_000,
+            epoch_duration: 604_800,
+            twap_window: 3_600,
+            max_settle_delay: 1_800,
+            min_spend: 1_000_000_000_000_000_000,
+            spend_bps: 2_500,
+            max_spend_per_epoch: 10_000_000_000_000_000_000,
+            max_buy_per_epoch: 5_000_000u128 * 1_000_000_000_000_000_000u128,
+            max_slippage_bps: 150,
+            max_twap_rise_ticks,
+            tick_lower,
+            tick_upper,
+            token_is_token0,
+            last_finalized_epoch: 0,
+            last_twap_set,
+            last_tsea_tick,
+        }
+    }
+
+    #[test]
+    fn clamp_tick_mirrors_burn_engine_bounds() {
+        // Active v1.5 ranges: token0 [-160350, -38250], token1 [38250, 160350].
+        assert_eq!(clamp_tick(-8_000_000, -160_350, -38_250), -160_350);
+        assert_eq!(clamp_tick(-160_350, -160_350, -38_250), -160_350);
+        assert_eq!(clamp_tick(-100_000, -160_350, -38_250), -100_000);
+        assert_eq!(clamp_tick(-38_250, -160_350, -38_250), -38_250);
+        assert_eq!(clamp_tick(8_000_000, -160_350, -38_250), -38_250);
+
+        assert_eq!(clamp_tick(-8_000_000, 38_250, 160_350), 38_250);
+        assert_eq!(clamp_tick(38_250, 38_250, 160_350), 38_250);
+        assert_eq!(clamp_tick(100_000, 38_250, 160_350), 100_000);
+        assert_eq!(clamp_tick(160_350, 38_250, 160_350), 160_350);
+        assert_eq!(clamp_tick(8_000_000, 38_250, 160_350), 160_350);
+    }
+
+    #[test]
+    fn extreme_raw_ticks_clamp_for_both_token_orientations() {
+        let one = 1_000_000_000_000_000_000u128;
+        let max_buy = 5_000_000u128 * one;
+        let big_spend = 1_000_000u128 * one;
+
+        // TSEA = token0: pool range [-160350, -38250].
+        let snap0 = test_snapshot(true, -160_350, -38_250, true, -100_000, 100_000);
+        let high0 = evaluate_twap(8_000_000, &snap0, big_spend);
+        let low0 = evaluate_twap(-8_000_000, &snap0, big_spend);
+        assert_eq!(high0.raw_mean_tick, 8_000_000);
+        assert_eq!(high0.mean_tick, -38_250);
+        assert_eq!(high0.tsea_tick, -38_250);
+        assert_eq!(high0.quote_tsea_out, Some(max_buy));
+        assert_eq!(low0.mean_tick, -160_350);
+        assert_eq!(low0.tsea_tick, -160_350);
+        assert_eq!(low0.quote_tsea_out, Some(max_buy));
+        // Clamping happens before the breaker: raw +8M would look like a huge rise over
+        // -100000 and skip, but clamped -38250 is only +61750 <= maxTwapRiseTicks (100000).
+        assert!(!high0.breaker_would_skip);
+        assert!(!low0.breaker_would_skip);
+        // The clamped edge does trigger when the rise strictly exceeds maxTwapRiseTicks.
+        let trigger0 = test_snapshot(true, -160_350, -38_250, true, -160_350, 100_000);
+        let e0 = evaluate_twap(8_000_000, &trigger0, big_spend);
+        assert_eq!(e0.tsea_tick, -38_250);
+        assert!(e0.breaker_would_skip); // -38250 - (-160350) = 122100 > 100000
+                                        // Exactly at the limit is not a skip (strict >).
+        let edge0 = test_snapshot(true, -160_350, -38_250, true, -138_250, 100_000);
+        assert!(!evaluate_twap(8_000_000, &edge0, big_spend).breaker_would_skip);
+
+        // TSEA = token1: pool range [38250, 160350]; normalization negates the clamped tick.
+        let snap1 = test_snapshot(false, 38_250, 160_350, true, -100_000, 100_000);
+        let high1 = evaluate_twap(8_000_000, &snap1, big_spend);
+        let low1 = evaluate_twap(-8_000_000, &snap1, big_spend);
+        assert_eq!(high1.raw_mean_tick, 8_000_000);
+        assert_eq!(high1.mean_tick, 160_350);
+        assert_eq!(high1.tsea_tick, -160_350);
+        assert_eq!(high1.quote_tsea_out, Some(max_buy));
+        assert_eq!(low1.mean_tick, 38_250);
+        assert_eq!(low1.tsea_tick, -38_250);
+        assert_eq!(low1.quote_tsea_out, Some(max_buy));
+        // Raw -8M would normalize to +8M (rise +8.1M) and skip; clamped -38250 rises only 61750.
+        assert!(!high1.breaker_would_skip);
+        assert!(!low1.breaker_would_skip);
+        let trigger1 = test_snapshot(false, 38_250, 160_350, true, -160_350, 100_000);
+        let e1 = evaluate_twap(-8_000_000, &trigger1, big_spend);
+        assert_eq!(e1.mean_tick, 38_250);
+        assert_eq!(e1.tsea_tick, -38_250);
+        assert!(e1.breaker_would_skip); // 122100 > 100000
+        let edge1 = test_snapshot(false, 38_250, 160_350, true, -138_250, 100_000);
+        assert!(!evaluate_twap(-8_000_000, &edge1, big_spend).breaker_would_skip);
+
+        // Both orientations at the upper edge -38250 / 38250 quote the same TSEA amount.
+        let token0_upper = evaluate_twap(-38_250, &snap0, big_spend);
+        let token1_upper = evaluate_twap(38_250, &snap1, big_spend);
+        assert_eq!(token0_upper.tsea_tick, -38_250);
+        assert_eq!(token1_upper.tsea_tick, -38_250);
+        assert_eq!(token0_upper.quote_tsea_out, token1_upper.quote_tsea_out);
+        assert_eq!(token0_upper.quote_tsea_out, Some(max_buy));
+    }
+
+    #[test]
+    fn clamped_breaker_skip_with_below_min_spend_is_actionable() {
+        // Planned spend 0.5 WBNB is below the 1 WBNB minSpend in the test snapshot.
+        let below_min_spend = 500_000_000_000_000_000u128;
+        // Token0: raw +8M clamps to -38250 and breaks above lastTseaTick -160350.
+        let snap0 = test_snapshot(true, -160_350, -38_250, true, -160_350, 100_000);
+        let eval0 = evaluate_twap(8_000_000, &snap0, below_min_spend);
+        assert_eq!(eval0.mean_tick, -38_250);
+        assert!(eval0.breaker_would_skip);
+        assert!(below_min_spend < snap0.min_spend);
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, Some(eval0.breaker_would_skip), true),
+            SettleGate::Attempt { breaker_skip: true }
+        );
+        assert_eq!(
+            recommended_action(
+                "window_open",
+                true,
+                Some(eval0.breaker_would_skip),
+                true,
+                true
+            ),
+            "settle"
+        );
+
+        // Token1: raw -8M clamps to +38250 -> TSEA tick -38250, same breaker trigger.
+        let snap1 = test_snapshot(false, 38_250, 160_350, true, -160_350, 100_000);
+        let eval1 = evaluate_twap(-8_000_000, &snap1, below_min_spend);
+        assert_eq!(eval1.tsea_tick, -38_250);
+        assert!(eval1.breaker_would_skip);
+        assert_eq!(
+            evaluate_settle_gate("window_open", true, Some(eval1.breaker_would_skip), true),
+            SettleGate::Attempt { breaker_skip: true }
+        );
+
+        // Without a clamped breaker trigger, below-minSpend remains a retryable skip.
+        let calm0 = test_snapshot(true, -160_350, -38_250, true, -100_000, 100_000);
+        let calm_eval0 = evaluate_twap(8_000_000, &calm0, below_min_spend);
+        assert!(!calm_eval0.breaker_would_skip);
+        assert_eq!(
+            evaluate_settle_gate(
+                "window_open",
+                true,
+                Some(calm_eval0.breaker_would_skip),
+                true
+            ),
+            SettleGate::SkipBelowMinSpend
+        );
+        assert_eq!(
+            recommended_action(
+                "window_open",
+                true,
+                Some(calm_eval0.breaker_would_skip),
+                true,
+                false
+            ),
+            "wait"
+        );
+        let calm1 = test_snapshot(false, 38_250, 160_350, true, -100_000, 100_000);
+        let calm_eval1 = evaluate_twap(-8_000_000, &calm1, below_min_spend);
+        assert!(!calm_eval1.breaker_would_skip);
+        assert_eq!(
+            evaluate_settle_gate(
+                "window_open",
+                true,
+                Some(calm_eval1.breaker_would_skip),
+                true
+            ),
+            SettleGate::SkipBelowMinSpend
+        );
     }
 
     #[test]

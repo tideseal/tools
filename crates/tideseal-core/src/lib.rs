@@ -144,25 +144,66 @@ pub fn mean_tick(delta_cum: i128, window: u64) -> Result<i32, String> {
     Ok(t as i32)
 }
 
+/// Exact BurnEngine `_quoteAtTick` quote as a `BigUint`, mirroring Solidity's low- and
+/// high-ratio branches and their two-step floor arithmetic.
+///
+/// Solidity returns `uint256`; for valid ticks and a `u128` `base_amount` the exact result always
+/// fits in `uint256` (the same input range BurnEngine can pass). The explicit `uint256` bound
+/// check keeps the mirror defensive if the signature is ever widened.
+fn quote_at_tick_exact(
+    tick: i32,
+    base_amount: u128,
+    base_is_token0: bool,
+) -> Result<BigUint, String> {
+    let s = tick_to_sqrt_x96(tick)?;
+    let s2 = &s * &s;
+    let one_192 = BigUint::from(1u8) << 192;
+    let u128_max = BigUint::from(u128::MAX);
+    let base = BigUint::from(base_amount);
+    let out: BigUint = if base_is_token0 {
+        if s <= u128_max {
+            (&s2 * &base) / &one_192
+        } else {
+            // High-ratio branch (mirrors Uniswap OracleLibrary / BurnEngine `_quoteAtTick`):
+            // ratioX128Out = floor(s * s / 2^64), then floor(ratioX128Out * base / 2^128).
+            let ratio_x128_out = &s2 >> 64;
+            (ratio_x128_out * &base) >> 128
+        }
+    } else if s <= u128_max {
+        (&base * &one_192) / &s2
+    } else {
+        // High-ratio denominator branch: ratioX128In = floor(s * s / 2^64), then
+        // floor(base * 2^128 / ratioX128In).
+        let ratio_x128_in = &s2 >> 64;
+        (&base << 128) / ratio_x128_in
+    };
+    if out >= (BigUint::from(1u8) << 256) {
+        return Err("quote overflow".to_string());
+    }
+    Ok(out)
+}
+
 /// Quote `base_amount` of base token in quote token at `tick`, matching BurnEngine
 /// `_quoteAtTick`. `base_is_token0` is true when the base token address sorts before the
 /// quote token address (baseToken < quoteToken in Solidity).
+///
+/// The Solidity high-ratio branch is used when `sqrtRatioX96 > uint128::MAX` (ticks 443637 and
+/// above): `ratioX128 = floor(s * s / 2^64)` with a `2^128` denominator, applying both floors
+/// separately. Solidity returns a `uint256`; because this helper returns `u128`, exact quotes
+/// above `u128::MAX` saturate to `u128::MAX`. [`tide_engine_quote`] then applies `min(max_buy)`,
+/// matching on-chain output for extreme ticks where BurnEngine caps the quote by
+/// `maxBuyPerEpoch` (callers should still clamp the tick to `[tickLower, tickUpper]` first, as
+/// `settleEpoch` does).
 pub fn quote_at_tick(tick: i32, base_amount: u128, base_is_token0: bool) -> Result<u128, String> {
-    let s = tick_to_sqrt_x96(tick)?;
-    let s2 = &s * &s;
-    let two_192 = BigUint::from(1u8) << 192;
-    let out: BigUint = if base_is_token0 {
-        (s2 * BigUint::from(base_amount)) / two_192
-    } else {
-        (BigUint::from(base_amount) * two_192) / s2
-    };
-    out.to_u128().ok_or_else(|| "quote overflow".to_string())
+    let out = quote_at_tick_exact(tick, base_amount, base_is_token0)?;
+    Ok(out.to_u128().unwrap_or(u128::MAX))
 }
 
 /// TSEA output quoted by Tide Engine for a WBNB `spend` at `mean_tick`, after deducting the
-/// 0.25% pool fee, holding back `max_slippage_bps` for price impact (the v1.3 `effectiveIn`
-/// headroom), and applying the hard `max_buy` cap. `token_is_token0` tells whether TSEA
-/// sorts before WBNB (BurnEngine `tokenIsToken0`).
+/// 0.25% pool fee, holding back `max_slippage_bps` for price impact (the `effectiveIn` headroom),
+/// and applying the hard `max_buy` cap. `token_is_token0` tells whether TSEA sorts before WBNB
+/// (BurnEngine `tokenIsToken0`). `mean_tick` must already be clamped to `[tickLower, tickUpper]`
+/// as `BurnEngine.settleEpoch()` does before normalization, breaker and quote evaluation.
 pub fn tide_engine_quote(
     mean_tick: i32,
     spend: u128,
@@ -748,31 +789,41 @@ mod tests {
 
     #[test]
     fn bootstrap_params_token0_match_contract_fork() {
-        // Bootstrap deployment example: FDV $50k at BNB $458, TSEA = token0.
+        // Bootstrap deployment example: FDV $50k at BNB $458, TSEA = token0, active v1.5 LP
+        // upper range ~$10B (tick_upper -38250; launch sqrt/strike unchanged).
         let p =
-            bootstrap_params(50_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
+            bootstrap_params(50_000.0, 10_000_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
         assert_eq!(p.tick_lower, -160350);
-        assert_eq!(p.tick_upper, -75150);
+        assert_eq!(p.tick_upper, -38250);
         assert_eq!(p.expected_tick, -160350);
         assert_eq!(p.sqrt_price_x96, "26127488260606905400530315");
         // Effective tick -160350 gives FDV $49,808.29 and strike 0.000000108751725172 BNB.
         assert_eq!(p.strike_per_token_wei, "108751725172");
         assert!((p.effective_fdv_start_usd - 49_808.29).abs() < 0.1);
-        assert!((p.effective_fdv_end_usd - 249_635_084.13).abs() < 1.0);
+        // Effective upper FDV at tick -38250 is ~$9.99475B (<= $10B target).
+        assert!((p.effective_fdv_end_usd - 9_994_754_659.88).abs() < 1.0);
+        assert!(p.effective_fdv_end_usd <= p.fdv_end_usd);
     }
 
     #[test]
     fn bootstrap_params_token1_rounds_fdv_down() {
-        // Token1 is ceil-aligned so effective FDV never exceeds the $50k / $250M targets.
-        let p =
-            bootstrap_params(50_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, false, 50).unwrap();
-        assert_eq!(p.tick_lower, 75150);
+        // Token1 is ceil-aligned so effective FDV never exceeds the $50k / $10B targets.
+        let p = bootstrap_params(
+            50_000.0,
+            10_000_000_000.0,
+            458.0,
+            1_000_000_000.0,
+            false,
+            50,
+        )
+        .unwrap();
+        assert_eq!(p.tick_lower, 38250);
         assert_eq!(p.tick_upper, 160350);
         assert_eq!(p.expected_tick, 160350);
         assert_eq!(p.sqrt_price_x96, "240248954387660391812425877369667");
         assert_eq!(p.strike_per_token_wei, "108751725172");
         assert!((p.effective_fdv_start_usd - 49_808.29).abs() < 0.1);
-        assert!((p.effective_fdv_end_usd - 249_635_084.13).abs() < 1.0);
+        assert!((p.effective_fdv_end_usd - 9_994_754_659.88).abs() < 1.0);
         assert!(p.effective_fdv_start_usd <= p.fdv_start_usd);
         assert!(p.effective_fdv_end_usd <= p.fdv_end_usd);
     }
@@ -838,6 +889,112 @@ mod tests {
             1_000 * WAD
         );
         assert!(tide_engine_quote(138_155, 1, false, max_buy, 10_001).is_err());
+    }
+
+    #[test]
+    fn quote_high_ratio_branch_matches_burn_engine_vectors() {
+        // Tick 443636 is the last tick with sqrtRatioX96 <= uint128::MAX (low branch); tick
+        // 443637 is the first tick with sqrtRatioX96 > uint128::MAX (high-ratio branch).
+        let one = 1_000_000_000_000_000_000u128; // 1 WBNB
+        assert_eq!(
+            quote_at_tick(443_636, one, true).unwrap(),
+            18_446_050_711_097_703_529_776_342_895_654_370_894
+        );
+        assert_eq!(
+            quote_at_tick(443_637, one, true).unwrap(),
+            18_447_895_316_168_813_300_129_320_530_133_980_662
+        );
+        // Opposite direction (base token1 -> quote token0) uses the high-ratio denominator
+        // branch floor(base * 2^128 / floor(s^2 / 2^64)); 1e18 gives 0 at these ticks.
+        assert_eq!(quote_at_tick(443_636, one, false).unwrap(), 0);
+        assert_eq!(quote_at_tick(443_637, one, false).unwrap(), 0);
+        assert_eq!(
+            quote_at_tick(443_636, u128::MAX, false).unwrap(),
+            18_447_437_462_383_981_825
+        );
+        assert_eq!(
+            quote_at_tick(443_637, u128::MAX, false).unwrap(),
+            18_445_592_903_093_672_458
+        );
+
+        // Two-step floor semantics: ratioX128Out = floor(s^2 / 2^64), then
+        // floor(ratioX128Out * base / 2^128). At tick 443637 with base = u128::MAX - 7 the
+        // two-step result ends in ...047, one wei below the single-floor s^2*base/2^192 (...048).
+        let base = u128::MAX - 7;
+        let exact = quote_at_tick_exact(443_637, base, true).unwrap();
+        assert_eq!(
+            exact.to_string(),
+            "6277493482895618211785965515193498761374356418662395435047"
+        );
+        let s = tick_to_sqrt_x96(443_637).unwrap();
+        let one_step = (&s * &s * BigUint::from(base)) / (BigUint::from(1u8) << 192);
+        assert_eq!(&exact + BigUint::from(1u8), one_step);
+        assert!(exact < (BigUint::from(1u8) << 256));
+        // The public u128 helper saturates above u128::MAX; the engine caps by maxBuy later.
+        assert_eq!(quote_at_tick(443_637, base, true).unwrap(), u128::MAX);
+    }
+
+    #[test]
+    fn quote_extreme_ticks_saturate_and_engine_cap_matches_solidity() {
+        // 1 WBNB base amount.
+        let one = 1_000_000_000_000_000_000u128;
+        // Extreme low tick: WBNB (token1) -> TSEA (token0) is a huge uint256 in Solidity.
+        let exact_low = quote_at_tick_exact(-887_272, one, false).unwrap();
+        assert_eq!(
+            exact_low.to_string(),
+            "340256786698763678858396856460488307819979090561464864775"
+        );
+        assert!(exact_low > BigUint::from(u128::MAX));
+        assert_eq!(quote_at_tick(-887_272, one, false).unwrap(), u128::MAX);
+        // Extreme high tick: TSEA (token1) -> WBNB (token0) is the mirror huge uint256.
+        let exact_high = quote_at_tick_exact(887_272, one, true).unwrap();
+        assert_eq!(
+            exact_high.to_string(),
+            "340256786836388094070642339899681172762184831912720469415"
+        );
+        assert!(exact_high > BigUint::from(u128::MAX));
+        assert_eq!(quote_at_tick(887_272, one, true).unwrap(), u128::MAX);
+        // Small direction at the extremes rounds to zero as Solidity does.
+        assert_eq!(quote_at_tick(-887_272, one, true).unwrap(), 0);
+        assert_eq!(quote_at_tick(887_272, one, false).unwrap(), 0);
+
+        let max_buy = 5_000_000 * WAD;
+        // 1 WBNB spend.
+        let spend = 1_000_000_000_000_000_000u128;
+        // tide_engine_quote returns min(quoteOut, maxBuyPerEpoch) like settleEpoch() instead of
+        // failing with "quote overflow" at extreme ticks.
+        assert_eq!(
+            tide_engine_quote(-887_272, spend, true, max_buy, 150).unwrap(),
+            max_buy
+        );
+        assert_eq!(
+            tide_engine_quote(887_272, spend, false, max_buy, 150).unwrap(),
+            max_buy
+        );
+        assert_eq!(
+            tide_engine_quote(-887_272, spend, false, max_buy, 150).unwrap(),
+            0
+        );
+
+        // Active v1.5 upper edge: both token orientations agree exactly on the TSEA quote and
+        // both cap at maxBuyPerEpoch for a large spend.
+        assert_eq!(
+            tide_engine_quote(-38_250, spend, true, max_buy, 150).unwrap(),
+            45_023_834_032_337_265_515
+        );
+        assert_eq!(
+            tide_engine_quote(38_250, spend, false, max_buy, 150).unwrap(),
+            45_023_834_032_337_265_515
+        );
+        let big_spend = 1_000_000 * WAD;
+        assert_eq!(
+            tide_engine_quote(-38_250, big_spend, true, max_buy, 150).unwrap(),
+            max_buy
+        );
+        assert_eq!(
+            tide_engine_quote(38_250, big_spend, false, max_buy, 150).unwrap(),
+            max_buy
+        );
     }
 
     #[test]
