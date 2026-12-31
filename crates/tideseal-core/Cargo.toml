@@ -2,8 +2,10 @@
 name = "tideseal-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-description = "Pure-Rust math for TIDESEAL ($TSEA): tick/sqrtPrice config, founder pool schedules, BP1 burn math"
+# GPL-2.0-or-later (not the workspace MIT default): tick_to_sqrt_x96 is a port of
+# Uniswap v3-core TickMath, which is GPL-2.0-or-later. See README.md and LICENSE in this crate.
+license = "GPL-2.0-or-later"
+description = "Pure-Rust math for TIDESEAL ($TSEA): tick/sqrtPrice config, founder pool schedules, BP1 burn math (GPL-2.0-or-later due to the TickMath port)"
 
 [dependencies]
 num-bigint = "0.4"

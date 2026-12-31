@@ -1,37 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Pure-Rust math for TIDESEAL ($TSEA).
 //!
 //! Mirrors the on-chain Solidity logic so deployment parameters and founder-pool
 //! numbers can be generated and checked offline without trusting floating point
 //! where integer math matters:
 //! - [`tick_to_sqrt_x96`]: exact port of Uniswap v3-core `TickMath.getSqrtRatioAtTick`.
-//!   The algorithm and constants come from Uniswap v3-core (GPL-2.0-or-later); keep that
-//!   attribution/notice if you redistribute the port, or replace it with an independently
-//!   licensed implementation. Legal characterization of this Rust port is tracked in the HQ
-//!   spec-to-code review (D-09); the rest of the crate is plain MIT math.
+//!   The algorithm and constants come from Uniswap v3-core (GPL-2.0-or-later). This crate is
+//!   licensed `GPL-2.0-or-later` (see `crates/tideseal-core/LICENSE` and README); keep the
+//!   attribution and GPL notice when redistributing the port or binaries linked with it.
 //! - [`bootstrap_params`]: tick range, initial `sqrtPriceX96` and redeem strike price
 //!   from FDV targets and a BNB/USD snapshot.
-//! - [`month_index`], [`redeem_quota`], [`redeem_quota_effective`], [`redeem_cost`],
-//!   [`redeem_entitlement`], [`commitment_claimable`]: founder pool schedule helpers (spec v1.4 / E1: Redeem cliff 12 +
-//!   linear 60 months, fully vested at month 72; Commitment claimable from month 36).
+//! - [`month_index`], [`redeem_eligibility`], [`redeem_exercise_allowance`], [`redeem_exercise`],
+//!   [`redeem_remaining`], [`redeem_expiry_burnable`], [`redeem_tranche_vested`],
+//!   [`redeem_entitlement`], [`commitment_tranche`], [`commitment_vested`],
+//!   [`commitment_claimable`]: founder pool schedule helpers (tokenomics S5-flex: Redeem
+//!   exercise window months 13..=60 with cumulative eligibility and per-exercise 12+48 month
+//!   tranche vesting; Commitment 36-month cliff plus 60 monthly tranches in months 37..=96).
 //! - [`bp1_burn`]: FounderPool pro-rata burn (BP1) math.
 //! - [`mean_tick`], [`quote_at_tick`], [`tide_engine_quote`]: BurnEngine TWAP mean tick and
 //!   exact-output quote math.
 //!
 //! Nothing here performs network calls or handles private keys.
 
+use std::collections::BTreeMap;
+
 use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_TICK: i32 = 887_272;
+/// `month_index` caps at 120 months so the latest full-vest point (exercise at m60, k=60 -> m120)
+/// is representable; months beyond 120 read as 120 (fully vested, exercise closed).
 pub const MAX_MONTHS: u64 = 120;
 pub const MONTH_SECS: u64 = 30 * 24 * 60 * 60;
-/// Full months after launch through which Redeem vesting is still zero (FounderLock.CLIFF_MONTHS).
+/// Initial Redeem bucket: 5,000,000 TSEA (0.5% of 1,000,000,000 supply).
+pub const REDEEM_BUCKET: u128 = 5_000_000 * WAD;
+/// Initial Commitment bucket: 35,000,000 TSEA (3.5% of 1,000,000,000 supply).
+/// Founder pool = 0.5% Redeem + 3.5% Commitment = 4% (40,000,000 TSEA); LP = 96% (960,000,000).
+pub const COMMITMENT_BUCKET: u128 = 35_000_000 * WAD;
+/// Full months after launch through which Redeem exercise eligibility is zero (months 0..=12).
 pub const REDEEM_CLIFF_MONTHS: u64 = 12;
-/// Linear Redeem vesting length after the cliff (FounderLock.VEST_MONTHS): fully vested at month 72.
-pub const REDEEM_VEST_MONTHS: u64 = 60;
-/// Commitment tranches become claimable and transferable from this month (FounderLock.COMMITMENT_LOCK_MONTHS).
+/// Redeem eligibility accrues linearly over months 13..=60 (48 months) to the full bucket.
+pub const REDEEM_ELIGIBILITY_MONTHS: u64 = 48;
+/// Last month in which Redeem can be exercised (window is months 13..=60 inclusive).
+pub const REDEEM_FINAL_EXERCISE_MONTH: u64 = 60;
+/// First month after the Redeem exercise window closes (m >= 61: unexercised Redeem burnable).
+pub const REDEEM_EXPIRY_MONTH: u64 = 61;
+/// Per-tranche Redeem vesting: zero through k <= 12 months after the exercise month.
+pub const REDEEM_TRANCHE_CLIFF_MONTHS: u64 = 12;
+/// Per-tranche Redeem vesting: linear over k = 13..=59 and full (48/48) at k >= 60.
+pub const REDEEM_TRANCHE_VEST_MONTHS: u64 = 48;
+/// Commitment cliff: no vested value and no claims during months 0..=36 (36 full months).
 pub const COMMITMENT_LOCK_MONTHS: u64 = 36;
+/// First month in which Commitment vests/becomes claimable and transferable (m >= 37).
+pub const COMMITMENT_CLAIM_START_MONTH: u64 = 37;
+/// Number of monthly Commitment tranches (months 37..=96).
+pub const COMMITMENT_TRANCHES: u64 = 60;
+/// Month in which Commitment is fully vested; the m96 tranche takes all remaining unvested tokens.
+pub const COMMITMENT_FULL_MONTH: u64 = 96;
 pub const BPS: u128 = 10_000;
 pub const WAD: u128 = 1_000_000_000_000_000_000;
 /// PancakeSwap v3 pool fee tier 2500 = 0.25%, expressed in bps.
@@ -298,61 +324,135 @@ pub fn month_index(launch_ts: u64, now_ts: u64) -> u64 {
     }
 }
 
-/// Redeem monthly quota in token wei: remaining / (120 - month). Zero once the window is closed.
-pub fn redeem_quota(redeem_remaining: u128, month: u64) -> u128 {
-    if month >= MAX_MONTHS {
-        0
+/// Redeem exercise window status for a month (S5-flex):
+/// - months 0..=12: `BeforeCliff` (no eligibility, no exercise);
+/// - months 13..=60: `Open` (m60 is the final exercise month);
+/// - months 61+: `Closed` (unexercised Redeem is burnable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedeemExerciseWindow {
+    BeforeCliff,
+    Open,
+    Closed,
+}
+
+/// Classify `month` against the S5-flex Redeem exercise window.
+pub fn redeem_exercise_window(month: u64) -> RedeemExerciseWindow {
+    if month <= REDEEM_CLIFF_MONTHS {
+        RedeemExerciseWindow::BeforeCliff
+    } else if month <= REDEEM_FINAL_EXERCISE_MONTH {
+        RedeemExerciseWindow::Open
     } else {
-        redeem_remaining / (MAX_MONTHS - month) as u128
+        RedeemExerciseWindow::Closed
     }
 }
 
-/// Remaining Redeem exercise allowance for `month`, honoring `FounderPool`'s month-cap snapshot.
+/// Cumulative Redeem eligibility in token wei for `month` (S5-flex, no per-month expiry):
+/// - `0` for `month <= 12`;
+/// - `floor(redeem_bucket * (month - 12) / 48)` for `month` in `13..=59`;
+/// - `redeem_bucket` for `month >= 60`.
 ///
-/// On-chain, the first `exerciseRedeem` in a month snapshots `monthCap = redeemRemaining /
-/// (120 - month)`, sets `monthCapMonth = month` and resets `exercisedInMonth = 0`. Further
-/// exercises in the same month are capped by `exercisedInMonth + amount <= monthCap`, so a partial
-/// exercise or a BP1 burn after the snapshot does not shrink the rest of that month's allowance.
-/// A new month re-snapshots from the then-current `redeemRemaining`.
-///
-/// - `month_cap == 0` means no snapshot is supplied (fresh quota; `month_cap_month` must be `None`
-///   and `exercised_in_month` must be 0).
-/// - `month_cap > 0` requires `month_cap_month` (month 0 is valid and is not "unset").
-/// - When `month_cap_month == month`, the allowance is `min(month_cap - exercised_in_month,
-///   redeem_remaining)` (saturating, matching the on-chain `OverQuota` checks).
-/// - Otherwise (snapshot from an earlier month, or no snapshot) the fresh `redeem_quota` applies.
-/// - Once the window is closed (`month >= 120`) the allowance is always zero.
-pub fn redeem_quota_effective(
-    redeem_remaining: u128,
-    month: u64,
-    month_cap: u128,
-    month_cap_month: Option<u64>,
-    exercised_in_month: u128,
-) -> Result<u128, String> {
-    if month_cap == 0 {
-        if month_cap_month.is_some() || exercised_in_month > 0 {
-            return Err(
-                "month_cap_month/exercised_in_month require month_cap > 0 (0 means unset)".into(),
-            );
-        }
+/// `redeem_bucket` is 5,000,000 TSEA ([`REDEEM_BUCKET`]) at deployment. Unused eligibility
+/// carries forward: cumulative exercised can never exceed this value.
+pub fn redeem_eligibility(redeem_bucket: u128, month: u64) -> u128 {
+    if month <= REDEEM_CLIFF_MONTHS {
+        0
+    } else if month >= REDEEM_FINAL_EXERCISE_MONTH {
+        redeem_bucket
     } else {
-        let cap_month =
-            month_cap_month.ok_or_else(|| "month_cap > 0 requires month_cap_month".to_string())?;
-        if cap_month > month {
-            return Err(format!(
-                "month_cap_month {cap_month} is after current month {month}"
-            ));
-        }
+        (BigUint::from(redeem_bucket) * BigUint::from(month - REDEEM_CLIFF_MONTHS)
+            / BigUint::from(REDEEM_ELIGIBILITY_MONTHS))
+        .to_u128()
+        .unwrap_or(0)
     }
-    if month >= MAX_MONTHS {
+}
+
+/// Remaining Redeem bucket in token wei: `redeem_bucket - cumulative_exercised - burns`, where
+/// `burns` covers BP1 and any expiry burns already applied. Errors if the sum exceeds the bucket.
+pub fn redeem_remaining(
+    redeem_bucket: u128,
+    cumulative_exercised: u128,
+    burns: u128,
+) -> Result<u128, String> {
+    let used = cumulative_exercised
+        .checked_add(burns)
+        .ok_or_else(|| "exercised + burns overflow".to_string())?;
+    redeem_bucket.checked_sub(used).ok_or_else(|| {
+        format!("exercised + burns ({used}) exceeds redeem bucket ({redeem_bucket})")
+    })
+}
+
+/// Redeem exercise allowance still available at `month`, in token wei:
+/// `min(cumulative eligibility - cumulative exercised, redeem_remaining)` (saturating), and zero
+/// whenever the exercise window is not open (`month <= 12` or `month >= 61`). `burns` is the
+/// Redeem already burned by BP1 / expiry (see [`redeem_remaining`]).
+pub fn redeem_exercise_allowance(
+    redeem_bucket: u128,
+    cumulative_exercised: u128,
+    burns: u128,
+    month: u64,
+) -> Result<u128, String> {
+    let remaining = redeem_remaining(redeem_bucket, cumulative_exercised, burns)?;
+    if redeem_exercise_window(month) != RedeemExerciseWindow::Open {
         return Ok(0);
     }
-    if month_cap > 0 && month_cap_month == Some(month) {
-        Ok(month_cap
-            .saturating_sub(exercised_in_month)
-            .min(redeem_remaining))
+    let schedule_allowance =
+        redeem_eligibility(redeem_bucket, month).saturating_sub(cumulative_exercised);
+    Ok(schedule_allowance.min(remaining))
+}
+
+/// Validate a Redeem exercise of `amount` at `month` and return the new cumulative exercised
+/// amount. The window is months 13..=60 inclusive; `amount` must be > 0, the resulting cumulative
+/// exercised must not exceed [`redeem_eligibility`] for `month`, and `amount` cannot exceed the
+/// current [`redeem_remaining`] after `burns`.
+pub fn redeem_exercise(
+    redeem_bucket: u128,
+    cumulative_exercised: u128,
+    burns: u128,
+    month: u64,
+    amount: u128,
+) -> Result<u128, String> {
+    let remaining = redeem_remaining(redeem_bucket, cumulative_exercised, burns)?;
+    match redeem_exercise_window(month) {
+        RedeemExerciseWindow::BeforeCliff => {
+            return Err(format!(
+                "redeem exercise window is not open before month 13 (month {month})"
+            ))
+        }
+        RedeemExerciseWindow::Closed => {
+            return Err(format!(
+                "redeem exercise window closed after month 60 (month {month})"
+            ))
+        }
+        RedeemExerciseWindow::Open => {}
+    }
+    if amount == 0 {
+        return Err("redeem exercise amount must be > 0".into());
+    }
+    let eligible = redeem_eligibility(redeem_bucket, month);
+    let after = cumulative_exercised
+        .checked_add(amount)
+        .ok_or_else(|| "cumulative exercised overflow".to_string())?;
+    if after > eligible {
+        return Err(format!(
+            "exercise of {amount} would make cumulative exercised {after} exceed eligibility {eligible} at month {month}"
+        ));
+    }
+    if amount > remaining {
+        return Err(format!(
+            "exercise of {amount} exceeds redeem remaining {remaining} at month {month}"
+        ));
+    }
+    Ok(after)
+}
+
+/// Unexercised Redeem that becomes burnable after the exercise window: all `redeem_remaining`
+/// from month 61 onward, zero through month 60. Commitment is unaffected.
+pub fn redeem_expiry_burnable(redeem_remaining: u128, month: u64) -> u128 {
+    if month >= REDEEM_EXPIRY_MONTH {
+        redeem_remaining
     } else {
-        Ok(redeem_quota(redeem_remaining, month))
+        0
     }
 }
 
@@ -364,35 +464,136 @@ pub fn redeem_cost(tokens_wei: u128, strike_per_token_wei: u128) -> Result<u128,
         .ok_or_else(|| "redeem cost overflow".to_string())
 }
 
-/// Redeem unlock numerator over 60, matching `FounderLock.redeemUnlockNumerator`: 0 through month
-/// 12 inclusive, 1..59 for months 13..71, and 60 from month 72 onward (fully vested).
-pub fn redeem_unlock_numerator(month: u64) -> u64 {
-    if month <= REDEEM_CLIFF_MONTHS {
+/// Per-tranche Redeem vesting numerator over 48 for `k = months since exercise` (S5-flex):
+/// - `0` for `k <= 12`;
+/// - `k - 12` for `k` in `13..=59`;
+/// - `48` for `k >= 60`.
+///
+/// An exercise at month 13 first has a non-zero value at month 26 (k=13) and is fully vested at
+/// month 73 (k=60); an exercise at month 60 first has value at month 73 and is full at month 120.
+pub fn redeem_tranche_vest_numerator(months_since_exercise: u64) -> u64 {
+    if months_since_exercise <= REDEEM_TRANCHE_CLIFF_MONTHS {
         0
-    } else if month >= REDEEM_CLIFF_MONTHS + REDEEM_VEST_MONTHS {
-        REDEEM_VEST_MONTHS
+    } else if months_since_exercise >= REDEEM_TRANCHE_CLIFF_MONTHS + REDEEM_TRANCHE_VEST_MONTHS {
+        REDEEM_TRANCHE_VEST_MONTHS
     } else {
-        month - REDEEM_CLIFF_MONTHS
+        months_since_exercise - REDEEM_TRANCHE_CLIFF_MONTHS
     }
 }
 
-/// Redeem entitlement in token wei: `floor(total * numerator / 60)`, matching
-/// `FounderLock.redeemEntitlement`.
-pub fn redeem_entitlement(redeem_total: u128, month: u64) -> u128 {
-    let num = redeem_unlock_numerator(month) as u128;
-    (BigUint::from(redeem_total) * BigUint::from(num) / BigUint::from(REDEEM_VEST_MONTHS))
-        .to_u128()
-        .unwrap_or(0)
+/// Vested entitlement in token wei of one Redeem exercise tranche:
+/// `floor(tranche_amount * V(month - exercise_month) / 48)`. `exercise_month` must be in
+/// `13..=60` and `month` cannot precede it.
+pub fn redeem_tranche_vested(
+    tranche_amount: u128,
+    exercise_month: u64,
+    month: u64,
+) -> Result<u128, String> {
+    if !(REDEEM_CLIFF_MONTHS + 1..=REDEEM_FINAL_EXERCISE_MONTH).contains(&exercise_month) {
+        return Err(format!(
+            "tranche exercise month must be in 13..=60, got {exercise_month}"
+        ));
+    }
+    if month < exercise_month {
+        return Err(format!(
+            "current month {month} is before tranche exercise month {exercise_month}"
+        ));
+    }
+    let numerator = redeem_tranche_vest_numerator(month - exercise_month) as u128;
+    Ok((BigUint::from(tranche_amount) * BigUint::from(numerator)
+        / BigUint::from(REDEEM_TRANCHE_VEST_MONTHS))
+    .to_u128()
+    .unwrap_or(0))
 }
 
-/// Commitment claimable: zero before month 36, then `vested - claimed`, matching
-/// `FounderLock.claimableCommitment`.
+/// Total Redeem entitlement in token wei at `month`: `sum floor(tranche_amount * V(k) / 48)`
+/// over exercised tranches `(exercise_month, amount)`.
+///
+/// Same-month exercises are merged (amounts summed) before the floor division, mirroring on-chain
+/// storage where same-month exercises share one tranche; passing duplicates therefore yields the
+/// same result as passing the merged tranche. Each `exercise_month` must be in `13..=60`, each
+/// amount must be > 0, and `month` cannot precede any exercise month.
+pub fn redeem_entitlement(tranches: &[(u64, u128)], month: u64) -> Result<u128, String> {
+    let mut merged: BTreeMap<u64, u128> = BTreeMap::new();
+    for &(exercise_month, amount) in tranches {
+        if !(REDEEM_CLIFF_MONTHS + 1..=REDEEM_FINAL_EXERCISE_MONTH).contains(&exercise_month) {
+            return Err(format!(
+                "tranche exercise month must be in 13..=60, got {exercise_month}"
+            ));
+        }
+        if amount == 0 {
+            return Err("tranche amount must be > 0".into());
+        }
+        if month < exercise_month {
+            return Err(format!(
+                "current month {month} is before tranche exercise month {exercise_month}"
+            ));
+        }
+        let entry = merged.entry(exercise_month).or_insert(0);
+        *entry = entry
+            .checked_add(amount)
+            .ok_or_else(|| "same-month tranche amount overflow".to_string())?;
+    }
+    let mut total: u128 = 0;
+    for (exercise_month, amount) in merged {
+        let vested = redeem_tranche_vested(amount, exercise_month, month)?;
+        total = total
+            .checked_add(vested)
+            .ok_or_else(|| "redeem entitlement overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+/// Redeem tokens claimable now: total entitlement minus already released tokens (saturating).
+pub fn redeem_claimable(entitlement: u128, released: u128) -> u128 {
+    entitlement.saturating_sub(released)
+}
+
+/// Commitment tranche vested in `month` (S5-flex): `floor(commitment_remaining / (97 - month))`
+/// for `month` in `37..=96`. The final tranche at month 96 divides by 1 and takes all remaining
+/// unvested Commitment, so Commitment is fully vested at month 96. Errors outside 37..=96.
+pub fn commitment_tranche(commitment_remaining: u128, month: u64) -> Result<u128, String> {
+    if !(COMMITMENT_CLAIM_START_MONTH..=COMMITMENT_FULL_MONTH).contains(&month) {
+        return Err(format!(
+            "commitment tranche month must be in 37..=96, got {month}"
+        ));
+    }
+    Ok(commitment_remaining / (COMMITMENT_FULL_MONTH + 1 - month) as u128)
+}
+
+/// Cumulative Commitment vested in token wei at `month` (S5-flex, untouched bucket):
+/// zero for `month <= 36`; then monthly tranches for months 37..=min(month, 96), each
+/// `floor(remaining / (97 - m))`, full at month 96. This mirrors a month-by-month on-chain
+/// vesting loop, including floor rounding; BP1 burns reduce the on-chain unvested bucket but do
+/// not change this schedule projection.
+pub fn commitment_vested(commitment_total: u128, month: u64) -> u128 {
+    if month < COMMITMENT_CLAIM_START_MONTH {
+        return 0;
+    }
+    let end = month.min(COMMITMENT_FULL_MONTH);
+    let mut remaining = commitment_total;
+    let mut vested: u128 = 0;
+    for m in COMMITMENT_CLAIM_START_MONTH..=end {
+        let tranche = remaining / (COMMITMENT_FULL_MONTH + 1 - m) as u128;
+        remaining -= tranche;
+        vested += tranche;
+    }
+    vested
+}
+
+/// Commitment claimable: zero before month 37 (cliff), then `commitment_vested - claimed`
+/// (saturating).
 pub fn commitment_claimable(commitment_vested: u128, commitment_claimed: u128, month: u64) -> u128 {
-    if month < COMMITMENT_LOCK_MONTHS {
+    if month < COMMITMENT_CLAIM_START_MONTH {
         0
     } else {
         commitment_vested.saturating_sub(commitment_claimed)
     }
+}
+
+/// Commitment is claimable and transferable from month 37 onward (S5-flex).
+pub fn commitment_transferable(month: u64) -> bool {
+    month >= COMMITMENT_CLAIM_START_MONTH
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -547,7 +748,7 @@ mod tests {
 
     #[test]
     fn bootstrap_params_token0_match_contract_fork() {
-        // Spec v1.4 deployment example: FDV $50k at BNB $458, TSEA = token0.
+        // Bootstrap deployment example: FDV $50k at BNB $458, TSEA = token0.
         let p =
             bootstrap_params(50_000.0, 250_000_000.0, 458.0, 1_000_000_000.0, true, 50).unwrap();
         assert_eq!(p.tick_lower, -160350);
@@ -640,113 +841,411 @@ mod tests {
     }
 
     #[test]
-    fn month_and_quota() {
+    fn month_index_and_redeem_eligibility() {
         assert_eq!(month_index(1000, 1000), 0);
         assert_eq!(month_index(1000, 1000 + MONTH_SECS - 1), 0);
         assert_eq!(month_index(1000, 1000 + MONTH_SECS), 1);
+        assert_eq!(month_index(1000, 1000 + 60 * MONTH_SECS), 60);
+        assert_eq!(month_index(1000, 1000 + 61 * MONTH_SECS), 61);
+        assert_eq!(month_index(1000, 1000 + 120 * MONTH_SECS), 120);
         assert_eq!(month_index(1000, 1000 + 200 * MONTH_SECS), 120);
 
-        // v1.4 Opsi B: the initial Redeem bucket is 10,000,000 TSEA.
-        let t0 = parse_tokens("10000000").unwrap();
+        // S5-flex founder buckets: founder pool 4% = 0.5% Redeem (5,000,000) + 3.5% Commitment
+        // (35,000,000) = 40,000,000 TSEA out of 1,000,000,000 total supply (96% LP = 960,000,000).
+        let full = REDEEM_BUCKET;
+        assert_eq!(full, parse_tokens("5000000").unwrap());
+        assert_eq!(COMMITMENT_BUCKET, parse_tokens("35000000").unwrap());
+        assert_eq!(full + COMMITMENT_BUCKET, parse_tokens("40000000").unwrap());
         assert_eq!(
-            redeem_quota(t0, 0),
-            parse_tokens("83333.333333333333333333").unwrap()
+            parse_tokens("1000000000").unwrap() - (full + COMMITMENT_BUCKET),
+            parse_tokens("960000000").unwrap()
         );
-        assert_eq!(redeem_quota(t0, 119), t0);
-        assert_eq!(redeem_quota(t0, 120), 0);
+
+        // Cumulative Redeem eligibility: 0 through m12, linear over m13..59, full at m60+.
+        for m in [0, 1, 11, 12] {
+            assert_eq!(redeem_eligibility(full, m), 0);
+        }
+        assert_eq!(
+            redeem_eligibility(full, 13),
+            104_166_666_666_666_666_666_666
+        );
+        assert_eq!(
+            redeem_eligibility(full, 25),
+            1_354_166_666_666_666_666_666_666
+        );
+        assert_eq!(
+            redeem_eligibility(full, 26),
+            1_458_333_333_333_333_333_333_333
+        );
+        assert_eq!(
+            redeem_eligibility(full, 59),
+            4_895_833_333_333_333_333_333_333
+        );
+        assert_eq!(redeem_eligibility(full, 60), full);
+        assert_eq!(redeem_eligibility(full, 61), full);
+        assert_eq!(redeem_eligibility(full, 73), full);
+        assert_eq!(redeem_eligibility(full, 96), full);
+        assert_eq!(redeem_eligibility(full, 120), full);
+        // Floor rounding matches integer division.
+        assert_eq!(redeem_eligibility(47, 13), 0);
+        assert_eq!(redeem_eligibility(48, 13), 1);
+
+        // Window: months 13..=60 inclusive; m60 is the final exercise month, m61+ closed.
+        assert_eq!(
+            redeem_exercise_window(12),
+            RedeemExerciseWindow::BeforeCliff
+        );
+        assert_eq!(redeem_exercise_window(13), RedeemExerciseWindow::Open);
+        assert_eq!(redeem_exercise_window(26), RedeemExerciseWindow::Open);
+        assert_eq!(redeem_exercise_window(60), RedeemExerciseWindow::Open);
+        assert_eq!(redeem_exercise_window(61), RedeemExerciseWindow::Closed);
+        assert_eq!(redeem_exercise_window(120), RedeemExerciseWindow::Closed);
     }
 
     #[test]
-    fn redeem_cost_and_vesting() {
-        // Spec v1.4 strike example (FDV $50k at BNB $458, effective tick -160350): 108,751,725,172 wei/TSEA.
+    fn redeem_cost_unchanged() {
+        // Strike example (FDV $50k at BNB $458, effective tick -160350): 108,751,725,172 wei/TSEA.
         let strike = 108_751_725_172u128;
-        let full = parse_tokens("10000000").unwrap();
-        // Buying the whole 10,000,000 Redeem bucket costs 1.08751725172 BNB.
+        let full = REDEEM_BUCKET;
+        // Buying the whole 5,000,000 Redeem bucket costs 0.54375862586 BNB.
         assert_eq!(
             format_tokens(redeem_cost(full, strike).unwrap()),
-            "1.08751725172"
+            "0.54375862586"
         );
-
-        // Month-0 quota (10,000,000 / 120) costs about 0.00906 BNB at the same strike.
-        let q = redeem_quota(full, 0);
-        let cost = redeem_cost(q, strike).unwrap();
-        assert_eq!(cost, 9_062_643_764_333_333);
-        assert_eq!(format_tokens(cost), "0.009062643764333333");
-
-        // Redeem vesting mirrors FounderLock.redeemUnlockNumerator: 0 through the month-12 cliff,
-        // linear over months 13..71, and fully vested (60/60) from month 72 onward.
-        assert_eq!(redeem_unlock_numerator(0), 0);
-        assert_eq!(redeem_unlock_numerator(12), 0);
-        assert_eq!(redeem_unlock_numerator(13), 1);
-        assert_eq!(redeem_unlock_numerator(24), 12);
-        assert_eq!(redeem_unlock_numerator(36), 24);
-        assert_eq!(redeem_unlock_numerator(60), 48);
-        assert_eq!(redeem_unlock_numerator(71), 59);
-        assert_eq!(redeem_unlock_numerator(72), 60);
-        assert_eq!(redeem_unlock_numerator(73), 60);
-        assert_eq!(redeem_unlock_numerator(120), 60);
-
-        assert_eq!(redeem_entitlement(full, 12), 0);
+        assert_eq!(redeem_cost(full, strike).unwrap(), 543_758_625_860_000_000);
+        // Month-13 cumulative eligibility (104,166.666... TSEA) cost.
+        let e13 = redeem_eligibility(full, 13);
         assert_eq!(
-            redeem_entitlement(full, 13),
-            parse_tokens("166666.666666666666666666").unwrap()
+            format_tokens(redeem_cost(e13, strike).unwrap()),
+            "0.011328304705416666"
         );
-        // Month 24 = 12/60 = 20%; the old month-60 full-vest point is 48/60 = 80% under v1.4.
-        assert_eq!(
-            redeem_entitlement(full, 24),
-            parse_tokens("2000000").unwrap()
-        );
-        assert_eq!(
-            redeem_entitlement(full, 60),
-            parse_tokens("8000000").unwrap()
-        );
-        assert_eq!(
-            redeem_entitlement(full, 71),
-            parse_tokens("9833333.333333333333333333").unwrap()
-        );
-        assert_eq!(redeem_entitlement(full, 72), full);
-        assert_eq!(redeem_entitlement(full, 120), full);
-        // Floor rounding matches Solidity integer division.
-        assert_eq!(redeem_entitlement(1, 13), 0);
-        assert_eq!(redeem_entitlement(61, 13), 1);
-        assert_eq!(redeem_entitlement(1, 72), 1);
-
-        // Commitment is claimable/transferable only from month 36 (FounderLock.COMMITMENT_LOCK_MONTHS).
-        let vested = parse_tokens("4000000").unwrap();
-        let claimed = parse_tokens("1000000").unwrap();
-        assert_eq!(commitment_claimable(vested, claimed, 0), 0);
-        assert_eq!(commitment_claimable(vested, claimed, 24), 0);
-        assert_eq!(commitment_claimable(vested, claimed, 35), 0);
-        assert_eq!(
-            commitment_claimable(vested, claimed, 36),
-            parse_tokens("3000000").unwrap()
-        );
-        assert_eq!(
-            commitment_claimable(vested, claimed, 120),
-            parse_tokens("3000000").unwrap()
-        );
-        // Defensive saturation: claimed above vested yields zero rather than underflowing.
-        assert_eq!(commitment_claimable(claimed, vested, 36), 0);
     }
 
     #[test]
-    fn bp1_matches_v14_spec_example() {
-        // Spec v1.4 section 7.3 valid example: m = 12, no exercise, 12 Commitment tranches vested.
-        // S = 1,000,000,000; T = 10,000,000; K = 18,000,000; P = 28,000,000; B = 5,000,000.
+    fn redeem_allowance_carries_forward_and_closes() {
+        let full = REDEEM_BUCKET;
+        let one_m = parse_tokens("1000000").unwrap();
+
+        // Before the cliff no allowance and no exercise.
+        assert_eq!(redeem_exercise_allowance(full, 0, 0, 12).unwrap(), 0);
+        assert!(redeem_exercise(full, 0, 0, 12, 1).is_err());
+        assert_eq!(
+            redeem_exercise(full, 0, 0, 13, 0),
+            Err("redeem exercise amount must be > 0".into())
+        );
+
+        // m13: cumulative eligibility is 5M / 48 = 104,166.666...; full amount can be exercised.
+        let e13 = redeem_eligibility(full, 13);
+        assert_eq!(redeem_exercise_allowance(full, 0, 0, 13).unwrap(), e13);
+        assert_eq!(redeem_exercise(full, 0, 0, 13, e13).unwrap(), e13);
+        // Trying 1 wei more than eligibility fails.
+        assert!(redeem_exercise(full, 0, 0, 13, e13 + 1).is_err());
+
+        // Carry-forward: no exercise during m14..24, then 1,000,000 TSEA at m25.
+        // Eligibility at m25 is 5M * 13 / 48 = 1,354,166.666...; it was not forfeited monthly.
+        assert_eq!(redeem_exercise(full, 0, 0, 25, one_m).unwrap(), one_m);
+        let e25 = redeem_eligibility(full, 25);
+        assert_eq!(
+            redeem_exercise_allowance(full, one_m, 0, 25).unwrap(),
+            e25 - one_m
+        );
+        assert_eq!(format_tokens(e25 - one_m), "354166.666666666666666666");
+        // Cumulative exercised can never exceed cumulative eligibility.
+        assert!(redeem_exercise(full, one_m, 0, 25, e25 - one_m + 1).is_err());
+        assert!(redeem_exercise(full, one_m, 0, 25, e25).is_err());
+        assert_eq!(
+            redeem_exercise(full, one_m, 0, 25, e25 - one_m).unwrap(),
+            e25
+        );
+
+        // Someone who skips months 13..58 can exercise the whole m59 eligibility in one go.
+        let e59 = redeem_eligibility(full, 59);
+        assert_eq!(redeem_exercise_allowance(full, 0, 0, 59).unwrap(), e59);
+        assert_eq!(redeem_exercise(full, 0, 0, 59, e59).unwrap(), e59);
+        assert!(redeem_exercise(full, 0, 0, 59, e59 + 1).is_err());
+
+        // m60 is the final exercise month: remaining eligibility = full bucket - exercised.
+        assert_eq!(
+            redeem_exercise_allowance(full, one_m, 0, 60).unwrap(),
+            full - one_m
+        );
+        assert!(redeem_exercise(full, one_m, 0, 60, full - one_m + 1).is_err());
+        let all = redeem_exercise(full, one_m, 0, 60, full - one_m).unwrap();
+        assert_eq!(all, full);
+        assert_eq!(redeem_exercise_allowance(full, all, 0, 60).unwrap(), 0);
+
+        // m61+: window closed, no allowance, no exercise even with unused eligibility.
+        for m in [61, 73, 96, 120] {
+            assert_eq!(redeem_exercise_allowance(full, one_m, 0, m).unwrap(), 0);
+            assert!(redeem_exercise(full, one_m, 0, m, 1).is_err());
+        }
+
+        // Remaining Redeem = bucket - cumulative exercised - BP1/expiry burns.
+        assert_eq!(redeem_remaining(full, one_m, 0).unwrap(), full - one_m);
+        let burned = parse_tokens("500000").unwrap();
+        assert_eq!(
+            redeem_remaining(full, one_m, burned).unwrap(),
+            parse_tokens("3500000").unwrap()
+        );
+        assert!(redeem_remaining(full, full, 1).is_err());
+        assert!(redeem_remaining(full, u128::MAX, 1).is_err());
+
+        // BP1 burns cap the executable amount at redeem_remaining even when schedule eligibility
+        // is higher: at m60 with 1M exercised and 3M burned, eligibility leaves 4M but only 1M
+        // remains in the bucket.
+        let burned_3m = parse_tokens("3000000").unwrap();
+        assert_eq!(
+            redeem_exercise_allowance(full, one_m, burned_3m, 60).unwrap(),
+            one_m
+        );
+        assert!(redeem_exercise(full, one_m, burned_3m, 60, one_m + 1).is_err());
+        assert_eq!(
+            redeem_exercise(full, one_m, burned_3m, 60, one_m).unwrap(),
+            parse_tokens("2000000").unwrap()
+        );
+        // Inconsistent bucket inputs are rejected by allowance/exercise as well.
+        assert!(redeem_exercise_allowance(full, full, 1, 60).is_err());
+        assert!(redeem_exercise(full, full, 1, 60, 1).is_err());
+
+        // Expiry burn: nothing burnable through m60; from m61 all remaining Redeem is burnable.
+        let remaining = redeem_remaining(full, one_m, burned).unwrap();
+        assert_eq!(redeem_expiry_burnable(remaining, 0), 0);
+        assert_eq!(redeem_expiry_burnable(remaining, 60), 0);
+        assert_eq!(redeem_expiry_burnable(remaining, 61), remaining);
+        assert_eq!(redeem_expiry_burnable(remaining, 73), remaining);
+        assert_eq!(redeem_expiry_burnable(remaining, 120), remaining);
+        // Never exercised: the whole 5,000,000 Redeem bucket burns after m60.
+        assert_eq!(redeem_expiry_burnable(full, 60), 0);
+        assert_eq!(redeem_expiry_burnable(full, 61), full);
+    }
+
+    #[test]
+    fn redeem_tranche_vesting_boundaries() {
+        // V(k): 0 for k<=12, k-12 for k=13..59, 48 for k>=60 (denominator 48).
+        assert_eq!(redeem_tranche_vest_numerator(0), 0);
+        assert_eq!(redeem_tranche_vest_numerator(12), 0);
+        assert_eq!(redeem_tranche_vest_numerator(13), 1);
+        assert_eq!(redeem_tranche_vest_numerator(24), 12);
+        assert_eq!(redeem_tranche_vest_numerator(36), 24);
+        assert_eq!(redeem_tranche_vest_numerator(48), 36);
+        assert_eq!(redeem_tranche_vest_numerator(59), 47);
+        assert_eq!(redeem_tranche_vest_numerator(60), 48);
+        assert_eq!(redeem_tranche_vest_numerator(61), 48);
+        assert_eq!(redeem_tranche_vest_numerator(120), 48);
+
+        // Exercise at m13 (96,000 TSEA; within the 104,166.666... m13 eligibility):
+        // zero through m25, first non-zero at m26 (k=13), 47/48 at m72 (k=59),
+        // fully vested at m73 (k=60) and thereafter.
+        let t13 = parse_tokens("96000").unwrap();
+        assert_eq!(redeem_tranche_vested(t13, 13, 13).unwrap(), 0);
+        assert_eq!(redeem_tranche_vested(t13, 13, 25).unwrap(), 0);
+        assert_eq!(
+            redeem_tranche_vested(t13, 13, 26).unwrap(),
+            parse_tokens("2000").unwrap()
+        );
+        assert_eq!(
+            redeem_tranche_vested(t13, 13, 36).unwrap(),
+            parse_tokens("22000").unwrap()
+        );
+        assert_eq!(
+            redeem_tranche_vested(t13, 13, 60).unwrap(),
+            parse_tokens("94000").unwrap()
+        );
+        assert_eq!(
+            redeem_tranche_vested(t13, 13, 72).unwrap(),
+            parse_tokens("94000").unwrap()
+        );
+        assert_eq!(redeem_tranche_vested(t13, 13, 73).unwrap(), t13);
+        assert_eq!(redeem_tranche_vested(t13, 13, 120).unwrap(), t13);
+
+        // Exercise at m60 (1,000,000 TSEA): zero through m72, first non-zero at m73 (k=13),
+        // 36/48 at m96, 47/48 at m119, fully vested at m120 (k=60) and thereafter.
+        let t60 = parse_tokens("1000000").unwrap();
+        assert_eq!(redeem_tranche_vested(t60, 60, 60).unwrap(), 0);
+        assert_eq!(redeem_tranche_vested(t60, 60, 72).unwrap(), 0);
+        assert_eq!(
+            redeem_tranche_vested(t60, 60, 73).unwrap(),
+            parse_tokens("20833.333333333333333333").unwrap()
+        );
+        assert_eq!(
+            redeem_tranche_vested(t60, 60, 96).unwrap(),
+            parse_tokens("750000").unwrap()
+        );
+        assert_eq!(
+            redeem_tranche_vested(t60, 60, 119).unwrap(),
+            parse_tokens("979166.666666666666666666").unwrap()
+        );
+        assert_eq!(redeem_tranche_vested(t60, 60, 120).unwrap(), t60);
+        assert_eq!(redeem_tranche_vested(t60, 60, 121).unwrap(), t60);
+
+        // Floor rounding matches integer division.
+        assert_eq!(redeem_tranche_vested(48, 13, 26).unwrap(), 1);
+        assert_eq!(redeem_tranche_vested(47, 13, 26).unwrap(), 0);
+        assert_eq!(redeem_tranche_vested(1, 13, 25).unwrap(), 0);
+        assert_eq!(redeem_tranche_vested(1, 13, 73).unwrap(), 1);
+
+        // Exercise months outside 13..=60 and months before the exercise are rejected.
+        assert!(redeem_tranche_vested(t13, 12, 30).is_err());
+        assert!(redeem_tranche_vested(t13, 61, 120).is_err());
+        assert!(redeem_tranche_vested(t13, 13, 12).is_err());
+    }
+
+    #[test]
+    fn redeem_entitlement_sums_tranches_and_merges_same_month() {
+        let t13 = parse_tokens("96000").unwrap();
+        let t60 = parse_tokens("1000000").unwrap();
+
+        // Sum of two tranches at m73: m13 tranche is full (96,000); m60 tranche is at k=13.
+        let entitlement = redeem_entitlement(&[(13, t13), (60, t60)], 73).unwrap();
+        assert_eq!(
+            entitlement,
+            parse_tokens("116833.333333333333333333").unwrap()
+        );
+        // At m120 both are fully vested.
+        assert_eq!(
+            redeem_entitlement(&[(13, t13), (60, t60)], 120).unwrap(),
+            t13 + t60
+        );
+        // Claimable subtracts released tokens (saturating).
+        assert_eq!(
+            redeem_claimable(entitlement, parse_tokens("100000").unwrap()),
+            parse_tokens("16833.333333333333333333").unwrap()
+        );
+        assert_eq!(redeem_claimable(entitlement, entitlement + 1), 0);
+
+        // Same-month exercises merge (amounts summed) before floor division, so duplicates give
+        // exactly the same result as one merged tranche.
+        let whole = parse_tokens("96000").unwrap();
+        let half = parse_tokens("48000").unwrap();
+        for m in [13, 25, 26, 36, 59, 60, 72, 73, 120] {
+            assert_eq!(
+                redeem_entitlement(&[(13, half), (13, half)], m).unwrap(),
+                redeem_entitlement(&[(13, whole)], m).unwrap(),
+                "duplicate m13 tranches at month {m}"
+            );
+        }
+        // 29 + 30 wei at k=13: merged floor(59/48) = 1, whereas unmerged floors would be 0.
+        assert_eq!(redeem_entitlement(&[(13, 29), (13, 30)], 26).unwrap(), 1);
+        assert_eq!(redeem_entitlement(&[(13, 59)], 26).unwrap(), 1);
+        assert_eq!(redeem_entitlement(&[(13, 29), (14, 30)], 27).unwrap(), 0);
+        assert_eq!(redeem_entitlement(&[], 73).unwrap(), 0);
+        // A month before an exercise, bad exercise months, and zero amounts are rejected.
+        assert!(redeem_entitlement(&[(13, t13)], 12).is_err());
+        assert!(redeem_entitlement(&[(13, t13), (60, t60)], 59).is_err());
+        assert!(redeem_entitlement(&[(12, t13)], 73).is_err());
+        assert!(redeem_entitlement(&[(61, t60)], 120).is_err());
+        assert!(redeem_entitlement(&[(13, 0)], 73).is_err());
+    }
+
+    #[test]
+    fn commitment_s5_cliff_tranches_and_full_month() {
+        let total = COMMITMENT_BUCKET;
+        // 36-month cliff: no vested value, claimable or transferable through m36.
+        for m in [0, 12, 24, 35, 36] {
+            assert_eq!(commitment_vested(total, m), 0);
+            assert_eq!(commitment_claimable(commitment_vested(total, m), 0, m), 0);
+            assert!(!commitment_transferable(m));
+        }
+
+        // Monthly tranches m37..m96, each floor(remaining / (97 - m)); full at m96.
+        // With the 35,000,000 bucket, 35M/60 = 583,333.333... TSEA, so iterated floors leave
+        // tiny wei dust vs a direct K*n/60 formula until the m96 tranche takes all remaining.
+        assert_eq!(
+            commitment_vested(total, 37),
+            583_333_333_333_333_333_333_333
+        );
+        assert_eq!(
+            commitment_vested(total, 38),
+            1_166_666_666_666_666_666_666_666
+        );
+        assert_eq!(
+            commitment_vested(total, 39),
+            1_749_999_999_999_999_999_999_999
+        );
+        assert_eq!(
+            commitment_vested(total, 60),
+            13_999_999_999_999_999_999_999_992
+        );
+        assert_eq!(
+            commitment_vested(total, 72),
+            20_999_999_999_999_999_999_999_988
+        );
+        assert_eq!(
+            commitment_vested(total, 95),
+            34_416_666_666_666_666_666_666_666
+        );
+        assert_eq!(commitment_vested(total, 96), total);
+        assert_eq!(commitment_vested(total, 120), total);
+
+        // Claimable from m37, not m36.
+        let claimed = parse_tokens("100000").unwrap();
+        assert_eq!(commitment_claimable(total, 0, 36), 0);
+        assert_eq!(
+            commitment_claimable(total, 0, 37),
+            commitment_vested(total, 37)
+        );
+        assert_eq!(
+            commitment_claimable(commitment_vested(total, 37), claimed, 37),
+            parse_tokens("483333.333333333333333333").unwrap()
+        );
+        assert_eq!(
+            commitment_claimable(commitment_vested(total, 96), claimed, 96),
+            total - claimed
+        );
+        // Defensive saturation: claimed above vested yields zero rather than underflowing.
+        assert_eq!(
+            commitment_claimable(commitment_vested(total, 37), total, 37),
+            0
+        );
+        assert!(commitment_transferable(37));
+        assert!(commitment_transferable(96));
+
+        // Tranche helper: remaining / (97 - m); m96 takes all remaining; invalid months rejected.
+        assert_eq!(
+            commitment_tranche(total, 37).unwrap(),
+            583_333_333_333_333_333_333_333
+        );
+        assert_eq!(commitment_tranche(total, 96).unwrap(), total);
+        assert_eq!(commitment_tranche(1, 96).unwrap(), 1);
+        assert!(commitment_tranche(total, 36).is_err());
+        assert!(commitment_tranche(total, 97).is_err());
+
+        // Non-divisible bucket: the month-by-month loop floors each tranche against remaining,
+        // e.g. K=100 vests 1 wei/month early, jumps to 2 wei when rounding allows, and is 28 wei
+        // vested at m60 (not 40 as a direct K*(m-36)/60 formula would give); full at m96.
+        assert_eq!(commitment_vested(100, 37), 1);
+        assert_eq!(commitment_vested(100, 60), 28);
+        assert_eq!(commitment_vested(100, 96), 100);
+
+        // Full vesting at m96 is exact for arbitrary bucket sizes (final tranche divides by 1).
+        for k in [0u128, 1, 7, 59, 60, 61, 100, 1_000, WAD] {
+            assert_eq!(commitment_vested(k, 96), k);
+            assert_eq!(commitment_vested(k, 120), k);
+            assert!(commitment_vested(k, 37) <= k);
+            assert!(commitment_vested(k, 60) <= k);
+            assert!(commitment_vested(k, 95) <= k);
+        }
+    }
+
+    #[test]
+    fn bp1_matches_initial_pool_example() {
+        // BP1 formula unchanged, evaluated on the full 4% founder pool (40,000,000 TSEA):
+        // S = 1,000,000,000; T = 5,000,000; K = 35,000,000; P = 40,000,000; B = 5,000,000
+        // -> x = P*B/(S-P), split pro-rata over T and K.
         let supply = parse_tokens("1000000000").unwrap();
-        let pool = parse_tokens("28000000").unwrap();
-        let redeem = parse_tokens("10000000").unwrap();
-        let commitment = parse_tokens("18000000").unwrap();
+        let pool = parse_tokens("40000000").unwrap();
+        let redeem = parse_tokens("5000000").unwrap();
+        let commitment = parse_tokens("35000000").unwrap();
         let burned = parse_tokens("5000000").unwrap();
 
         let r = bp1_burn(supply, pool, redeem, commitment, burned).unwrap();
-        assert_eq!(r.x, "144032921810699588477366");
-        assert_eq!(r.x_redeem, "51440329218106995884773");
-        assert_eq!(r.x_commitment, "92592592592592592592593");
-        assert_eq!(r.redeem_remaining_after, "9948559670781893004115227");
-        assert_eq!(r.commitment_unvested_after, "17907407407407407407407407");
-        assert_eq!(r.pool_after, "27855967078189300411522634");
-        assert_eq!(r.supply_after, "994855967078189300411522634");
+        assert_eq!(r.x, "208333333333333333333333");
+        assert_eq!(r.x_redeem, "26041666666666666666666");
+        assert_eq!(r.x_commitment, "182291666666666666666667");
+        assert_eq!(r.redeem_remaining_after, "4973958333333333333333334");
+        assert_eq!(r.commitment_unvested_after, "34817708333333333333333333");
+        assert_eq!(r.pool_after, "39791666666666666666666667");
+        assert_eq!(r.supply_after, "994791666666666666666666667");
         // Bp1Result fields are raw wei strings (not human token amounts).
         assert_eq!(
             r.redeem_remaining_after.parse::<u128>().unwrap(),
@@ -772,8 +1271,8 @@ mod tests {
         );
 
         // No engine burn: supply is unchanged and the pool is untouched.
-        let pool = 28_000_000 * WAD;
-        let r = bp1_burn(supply, pool, 10_000_000 * WAD, 18_000_000 * WAD, 0).unwrap();
+        let pool = 40_000_000 * WAD;
+        let r = bp1_burn(supply, pool, 5_000_000 * WAD, 35_000_000 * WAD, 0).unwrap();
         assert_eq!(r.x, "0");
         assert_eq!(r.pool_after, pool.to_string());
         assert_eq!(r.supply_after, supply.to_string());
@@ -784,84 +1283,6 @@ mod tests {
 
         // Pool accounting is still validated on the early-return path.
         assert!(bp1_burn(supply, 1, 1, 1, burned).is_err());
-    }
-
-    #[test]
-    fn redeem_quota_effective_honors_month_cap_snapshot() {
-        let t0 = parse_tokens("10000000").unwrap();
-        let cap0 = redeem_quota(t0, 0);
-        assert_eq!(cap0, 83_333_333_333_333_333_333_333);
-
-        // No snapshot supplied: fresh quota from current remaining.
-        assert_eq!(
-            redeem_quota_effective(t0, 0, 0, None, 0).unwrap(),
-            redeem_quota(t0, 0)
-        );
-        assert_eq!(redeem_quota_effective(t0, 120, 0, None, 0).unwrap(), 0);
-
-        // First exercise of month 0: 50,000 TSEA. Snapshot cap stays 83,333.333...; the remaining
-        // allowance this month is cap - exercisedInMonth = 33,333.333..., NOT remaining / 120.
-        let exercised = parse_tokens("50000").unwrap();
-        let remaining = t0 - exercised;
-        let allowance = redeem_quota_effective(remaining, 0, cap0, Some(0), exercised).unwrap();
-        assert_eq!(allowance, cap0 - exercised);
-        assert_eq!(format_tokens(allowance), "33333.333333333333333333");
-        assert_ne!(allowance, redeem_quota(remaining, 0));
-        let cost = redeem_cost(allowance, 108_751_725_172).unwrap();
-        assert_eq!(
-            cost,
-            redeem_cost(cap0 - exercised, 108_751_725_172).unwrap()
-        );
-
-        // Same month after a BP1 burn: remaining shrinks further, snapshot cap and exercised are
-        // unchanged, so the allowance is still cap - exercised (and never exceeds remaining).
-        let remaining_after_bp1 = parse_tokens("9000000").unwrap();
-        assert_eq!(
-            redeem_quota_effective(remaining_after_bp1, 0, cap0, Some(0), exercised).unwrap(),
-            cap0 - exercised
-        );
-        assert_eq!(
-            redeem_quota_effective(parse_tokens("1000").unwrap(), 0, cap0, Some(0), exercised)
-                .unwrap(),
-            parse_tokens("1000").unwrap()
-        );
-
-        // Next month: the old snapshot no longer applies; a fresh quota is computed from the
-        // current remaining (9,950,000 / 119), not from the stale month-0 cap.
-        let next_month = redeem_quota_effective(remaining, 1, cap0, Some(0), exercised).unwrap();
-        assert_eq!(next_month, redeem_quota(remaining, 1));
-        assert_ne!(next_month, cap0 - exercised);
-
-        // Exhausted snapshot saturates to zero.
-        assert_eq!(
-            redeem_quota_effective(remaining, 0, cap0, Some(0), cap0).unwrap(),
-            0
-        );
-        assert_eq!(
-            redeem_quota_effective(remaining, 0, cap0, Some(0), cap0 + WAD).unwrap(),
-            0
-        );
-
-        // Window closed always yields zero, even with a stale snapshot.
-        assert_eq!(
-            redeem_quota_effective(remaining, 120, cap0, Some(0), exercised).unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn redeem_quota_effective_rejects_inconsistent_snapshots() {
-        let remaining = parse_tokens("10000000").unwrap();
-        // month_cap > 0 requires month_cap_month (month 0 is a valid value once supplied).
-        assert!(redeem_quota_effective(remaining, 0, remaining, None, 0).is_err());
-        assert!(redeem_quota_effective(remaining, 0, remaining, Some(0), 0).is_ok());
-        // Future snapshot month is invalid.
-        assert!(redeem_quota_effective(remaining, 1, remaining, Some(2), 0).is_err());
-        // 0 means unset, so dependent fields without month_cap are rejected rather than ignored.
-        assert!(redeem_quota_effective(remaining, 0, 0, Some(0), 0).is_err());
-        assert!(redeem_quota_effective(remaining, 0, 0, None, 1).is_err());
-        // Rejected even after the window closes.
-        assert!(redeem_quota_effective(remaining, 120, 0, None, 1).is_err());
     }
 
     #[test]

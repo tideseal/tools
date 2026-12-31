@@ -16,32 +16,39 @@ BNB Chain smart contracts must be EVM bytecode (Solidity/Vyper); Rust does not c
 
 | Crate | What it does |
 |---|---|
-| `tideseal-core` | Pure-Rust math mirroring the contracts: TickMath port (`sqrt(1.0001^tick)*2^96`), Bootstrap config generator (ticks + sqrtPriceX96 + strike from FDV targets and a BNB/USD snapshot), founder pool schedule math (month index, redeem quota/cost, vesting numerator), BP1 pro-rata burn math, and BurnEngine mean-tick + quote math. |
+| `tideseal-core` | Pure-Rust math mirroring the contracts: TickMath port (`sqrt(1.0001^tick)*2^96`), Bootstrap config generator (ticks + sqrtPriceX96 + strike from FDV targets and a BNB/USD snapshot), S5-flex founder pool schedule math (month index, cumulative Redeem eligibility/window/expiry, per-exercise tranche vesting, Commitment 37..96 tranches, redeem cost), BP1 pro-rata burn math, and BurnEngine mean-tick + quote math. Licensed GPL-2.0-or-later (see License). |
 | `tideseal-cli` | `tideseal` command-line front end: `bootstrap-config`, `schedule`, `bp1`. Outputs JSON. |
 | `tideseal-keeper` | Permissionless `alloy` keeper for `BurnEngine.settleEpoch()` and chunked Pancake v3 oracle growth, plus a read-only Tide Report (`status`). |
 | `tideseal-report` | Read-only `alloy` Tide Report JSON generator for a deployed system; outputs `tide-report.json` for a static Cloudflare Pages site (`crates/tideseal-report/site/`). |
 
-Tests: 13 in `tideseal-core`, 6 in `tideseal-cli`, 12 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
+Tests: 15 in `tideseal-core`, 11 in `tideseal-cli`, 12 in `tideseal-keeper`, and 2 in `tideseal-report` (`cargo test --workspace`).
 
-Founder schedule (spec v1.4 / E1, mirrors `FounderPool` and `FounderLock`): Redeem vests with a 12-month cliff plus 60 linear months, `V(m) = 0` for `m <= 12`, `(m - 12) / 60` for `12 < m < 72`, and `1` for `m >= 72` (fully vested at month 72). Commitment is claimable and transferable only from month 36. Initial buckets are 10,000,000 Redeem and 20,000,000 Commitment. `tideseal-cli schedule` defaults `--redeem-remaining` to `10000000`, reports `redeem_unlock_numerator_over_60`, and marks `commitment_transferable` true only from month 36.
+Founder schedule (tokenomics **S5-flex**, mirrors `FounderPool` and `FounderLock`): the founder pool is 4% of the 1,000,000,000 supply = 40,000,000 TSEA, split **0.5% Redeem (5,000,000 TSEA)** and **3.5% Commitment (35,000,000 TSEA)**; LP is 96% (960,000,000 TSEA). Months are `floor((now - launch) / 30 days)` capped at 120.
 
-`tideseal-cli schedule` also mirrors `FounderPool`'s monthly cap snapshot. On-chain, the first `exerciseRedeem` in a month snapshots `monthCap = redeemRemaining / (120 - month)` and further exercises that month are limited by `monthCap - exercisedInMonth`; a new month recomputes the cap from the then-current `redeemRemaining` (after partial exercises or BP1 burns). Pass the on-chain public values with `--month-cap <TSEA>`, `--month-cap-month <m>` and `--exercised-in-month <TSEA>`:
+- **Redeem exercise window**: months 13..=60 inclusive (m60 is the final exercise month; m<=12 before the cliff, m>=61 closed). Cumulative eligibility is `0` for `m <= 12`, `floor(5,000,000e18 * (m - 12) / 48)` for `m = 13..59`, and `5,000,000e18` for `m >= 60`. There is no per-month expiry: unused eligibility carries forward, cumulative exercised can never exceed eligibility, and `remaining = 5,000,000 - exercised - BP1/expiry burns`. Executable allowance is `min(eligibility - exercised, remaining)` while the window is open.
+- **Expiry**: from month 61 onward all remaining unexercised Redeem is burnable (if never exercised, the full 5,000,000 burns after m60). Commitment is unaffected.
+- **Redeem per-tranche vesting**: each exercise at month `e` records a tranche. With `k = m - e`, `V(k) = 0` for `k <= 12`, `k - 12` for `k = 13..59`, `48` for `k >= 60`, and entitlement is `sum floor(tranche_amount * V(k) / 48)`. First non-zero value is 13 months after exercise and full vesting is 60 months after exercise (m13 exercise: first claim m26, full m73; m60 exercise: first claim m73, full m120). Same-month exercises merge into one tranche (amounts summed) before the floor division.
+- **Commitment (S5)**: 36-month cliff with no vested value before month 37, then 60 monthly tranches at months 37..=96; each month `m` vests `floor(remaining / (97 - m))` and the m96 tranche takes all remaining, so Commitment is fully vested at m96. Claimable/transferable from month 37 (claimable is vested minus claimed).
+- **Strike/cost/BP1 unchanged**: 108,751,725,172 wei per whole TSEA at the example tick, **0.54375862586 BNB for the 5,000,000 TSEA Redeem bucket**, and `x = pool * engineBurned / (supplyBefore - pool)` split pro-rata.
 
-- `--month-cap` defaults to `0`, which means "no snapshot supplied" and returns the fresh quota from `--redeem-remaining`.
-- A non-zero `--month-cap` requires `--month-cap-month`; month `0` is a valid snapshot month (do not omit it). `--exercised-in-month` and `--month-cap-month` without a non-zero `--month-cap` are rejected rather than silently ignored.
-- When `--month-cap-month` equals the current month, `redeem_quota_*` (and its cost) is the remaining allowance `min(monthCap - exercisedInMonth, redeemRemaining)`. Otherwise the snapshot is stale and a fresh quota is computed.
-- Output keeps `redeem_quota_tokens`, `redeem_quota_wei` and `redeem_quota_cost` (now the remaining allowance for the month) and adds `redeem_quota_source` (`fresh`, `month_cap_snapshot` or `window_closed`), `month_cap_month`, `month_cap_tokens`, `month_cap_wei`, `exercised_in_month_tokens` and `exercised_in_month_wei`. Snapshot fields are `null` unless the snapshot applies to the current month.
-- `bp1` with an empty pool (`--pool 0`) now reports the post-burn supply `supply - engine_burned` even though FounderPool's own burn `x` is zero, matching on-chain `FounderPool.onProtocolBurn` early return after `BurnEngine` has already burned.
+`tideseal-cli schedule` exposes the S5-flex schedule. Inputs: `--launch`, `--now`, `--redeem-bucket` (default `5000000`), `--redeem-exercised` (cumulative, default `0`), `--redeem-burned` (BP1/expiry burns already applied, default `0`), `--redeem-released` (default `0`), repeatable `--redeem-tranche MONTH:AMOUNT` (e.g. `--redeem-tranche 13:96000 --redeem-tranche 60:1000000`), or the summary flag `--redeem-exercise-month MONTH` that treats all cumulative exercised as one tranche (mutually exclusive with `--redeem-tranche`), `--commitment-bucket` (default `35000000`), `--commitment-claimed` (default `0`) and optional `--strike-per-token-wei`.
+
+- Output JSON includes `month`, `redeem_eligibility_*`, `redeem_remaining_*`, `redeem_exercise_window` (`before_cliff`, `open`, `closed`), `redeem_exercise_open`/`redeem_exercise_closed`, `redeem_exercise_allowance_*` and its cost, `redeem_expiry_burnable_*`, per-tranche `redeem_tranches[]` (`exercise_month`, `amount_*`, `months_since_exercise`, `vest_numerator_over_48`, `vested_*`, `fully_vested`), `redeem_entitlement_*`, `redeem_claimable_*`, `commitment_vested_*`, `commitment_claimable_*`, `commitment_transferable`, `commitment_claim_start_month` (37) and `commitment_full_month` (96). `*_tokens` fields are human TSEA; `*_wei` fields are raw wei.
+- Tranche amounts must sum to `--redeem-exercised`; a positive `--redeem-exercised` without either `--redeem-tranche` or `--redeem-exercise-month` is rejected. Tranche months must be 13..=60, cannot be later than the queried month, and cumulative tranches through any exercise month cannot exceed that month's cumulative eligibility (for example, more than 104,166.666... TSEA at m13 is rejected). `exercised + burned` cannot exceed the bucket.
+- The v1.4 `--redeem-remaining`, `--redeem-total`, `--commitment-vested`, `--month-cap`, `--month-cap-month` and `--exercised-in-month` flags were removed: S5-flex replaces the monthly cap snapshot with cumulative eligibility and computes Commitment vesting from the bucket and month. Use git history for the old v1.4 CLI.
+- `bp1` with an empty pool (`--pool 0`) still reports post-burn supply `supply - engine_burned` even though FounderPool's own burn `x` is zero, matching on-chain `FounderPool.onProtocolBurn` early return after `BurnEngine` has already burned.
 
 ## Usage
 
 ```bash
 cargo test --workspace
 cargo run -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0
-cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 10000000
-# Same month after a 50,000 TSEA exercise: quota is the snapshot cap (83,333.333...) minus 50,000 = 33,333.333...
-cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 9950000 --redeem-total 50000 --month-cap 83333.333333333333333333 --month-cap-month 0 --exercised-in-month 50000
-cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 28000000 --redeem-remaining 10000000 --commitment-unvested 18000000 --engine-burned 5000000
+cargo run -p tideseal-cli -- schedule --launch 1000000 --now 1000000
+# m13 (now = launch + 13 * 30 days = 34696000): window open, eligibility 104,166.666... TSEA, Commitment still locked
+cargo run -p tideseal-cli -- schedule --launch 1000000 --now 34696000 --strike-per-token-wei 108751725172
+# m73 (now = 190216000) with 96,000 exercised at m13 and 1,000,000 at m60: entitlement 96,000 + 20,833.333... TSEA
+cargo run -p tideseal-cli -- schedule --launch 1000000 --now 190216000 --redeem-exercised 1096000 --redeem-tranche 13:96000 --redeem-tranche 60:1000000 --redeem-released 100000
+cargo run -p tideseal-cli -- bp1 --supply 1000000000 --pool 40000000 --redeem-remaining 5000000 --commitment-unvested 35000000 --engine-burned 5000000
 ```
 
 ### Keeper
@@ -90,7 +97,7 @@ Keeper notes:
 }
 ```
 
-For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 160350`, `expected_tick = 160350`, `sqrt_price_x96 = 240248954387660391812425877369667`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price. The deployment snapshot at 31 Dec 2026 uses the v1.4 allocation: 97% LP (970M), 1% Redeem (10M), 2% Commitment (20M).
+For TSEA = token1 the same inputs produce `tick_lower = 75150`, `tick_upper = 160350`, `expected_tick = 160350`, `sqrt_price_x96 = 240248954387660391812425877369667`; the strike and effective FDVs are identical. Both orientations round FDV **down** (≤ target) and derive the strike from the effective launch tick, not the raw target price. The deployment allocation at 31 Dec 2026 keeps the 4% founder pool under S5-flex: 96% LP (960M), 0.5% Redeem (5M), 3.5% Commitment (35M).
 
 ### Tide Report static
 
@@ -109,4 +116,13 @@ The site folder is `crates/tideseal-report/site/` (`index.html` + `data.example.
 
 ## License
 
-MIT — see `LICENSE`. The TickMath port in `tideseal-core` (algorithm and constants) originates from Uniswap v3-core, which is GPL-2.0-or-later; keep that attribution/notice when redistributing the port, or replace it with an independently licensed implementation. Legal characterization of the Rust port is noted as open in the HQ spec-to-code review (D-09).
+Workspace default is **MIT** — see root `LICENSE`. Exception: `crates/tideseal-core` is **GPL-2.0-or-later** (`crates/tideseal-core/Cargo.toml`, `crates/tideseal-core/LICENSE`, SPDX header in `src/lib.rs`) because its `tick_to_sqrt_x96` is a Rust port of Uniswap v3-core `TickMath` (GPL-2.0-or-later). This resolves D-09 with the founder-approved option 3A (license the crate GPL-2.0-or-later, keep the workspace MIT default for the other crates, and keep attribution explicit).
+
+Redistribution notes (not legal advice):
+
+- Source redistribution of `tideseal-core` must keep GPL-2.0-or-later, the Uniswap v3-core attribution and corresponding source, and must not add restrictions on GPL rights.
+- Binaries that statically link `tideseal-core` — the `tideseal` CLI and `tideseal-keeper` — are combined works: distributing those binaries triggers GPL-2.0-or-later obligations for the combined binary (corresponding source and license notices for the GPL-covered parts), even though those crates' own source is listed as MIT.
+- Internal/private use or deployment without distribution does not trigger GPL distribution duties.
+- If GPL-2.0-or-later is not acceptable for a planned redistribution, replace the TickMath port with an independently licensed implementation and re-evaluate the crate license.
+
+See `crates/tideseal-core/README.md` for the full notice.

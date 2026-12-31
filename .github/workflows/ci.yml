@@ -20,16 +20,31 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
-      - name: CLI smoke (bootstrap config, v1.4 $50k example)
+      - name: CLI smoke (bootstrap config, $50k example)
         run: |
           cargo run -q -p tideseal-cli -- bootstrap-config --fdv-start-usd 50000 --fdv-end-usd 250000000 --bnb-usd 458 --token-position token0 | tee /tmp/bootstrap.json
           grep -q '"tick_lower": -160350' /tmp/bootstrap.json
           grep -q '"tick_upper": -75150' /tmp/bootstrap.json
           grep -q '"strike_per_token_wei": "108751725172"' /tmp/bootstrap.json
-      - name: CLI smoke (schedule month-cap snapshot + BP1 early return)
+      - name: CLI smoke (S5-flex schedule + BP1 early return)
         run: |
-          cargo run -q -p tideseal-cli -- schedule --launch 1000000 --now 1000000 --redeem-remaining 9950000 --redeem-total 50000 --month-cap 83333.333333333333333333 --month-cap-month 0 --exercised-in-month 50000 | tee /tmp/schedule.json
-          grep -q '"redeem_quota_source": "month_cap_snapshot"' /tmp/schedule.json
-          grep -q '"redeem_quota_tokens": "33333.333333333333333333"' /tmp/schedule.json
+          cargo run -q -p tideseal-cli -- schedule --launch 1000000 --now 190216000 --redeem-exercised 1096000 --redeem-tranche 13:96000 --redeem-tranche 60:1000000 --redeem-released 100000 --strike-per-token-wei 108751725172 | tee /tmp/schedule.json
+          grep -q '"month": 73' /tmp/schedule.json
+          grep -q '"redeem_exercise_window": "closed"' /tmp/schedule.json
+          grep -q '"redeem_entitlement_tokens": "116833.333333333333333333"' /tmp/schedule.json
+          grep -q '"redeem_claimable_tokens": "16833.333333333333333333"' /tmp/schedule.json
+          grep -q '"redeem_remaining_tokens": "3904000"' /tmp/schedule.json
+          grep -q '"commitment_full_month": 96' /tmp/schedule.json
+          cargo run -q -p tideseal-cli -- schedule --launch 1000000 --now 156520000 --redeem-exercised 1000000 --redeem-exercise-month 60 --strike-per-token-wei 108751725172 | tee /tmp/schedule60.json
+          grep -q '"month": 60' /tmp/schedule60.json
+          grep -q '"redeem_exercise_window": "open"' /tmp/schedule60.json
+          grep -q '"redeem_remaining_tokens": "4000000"' /tmp/schedule60.json
+          grep -q '"commitment_vested_tokens": "13999999.999999999999999992"' /tmp/schedule60.json
+          cargo run -q -p tideseal-cli -- schedule --launch 1000000 --now 34696000 --strike-per-token-wei 108751725172 | tee /tmp/schedule13.json
+          grep -q '"redeem_eligibility_tokens": "104166.666666666666666666"' /tmp/schedule13.json
+          grep -q '"redeem_exercise_allowance_cost": {' /tmp/schedule13.json
+          cargo run -q -p tideseal-cli -- schedule --launch 1000000 --now 156520000 --strike-per-token-wei 108751725172 | tee /tmp/schedule60full.json
+          grep -q '"redeem_exercise_allowance_tokens": "5000000"' /tmp/schedule60full.json
+          grep -q '"bnb": "0.54375862586"' /tmp/schedule60full.json
           cargo run -q -p tideseal-cli -- bp1 --supply 1000000000 --pool 0 --redeem-remaining 0 --commitment-unvested 0 --engine-burned 5000000 | tee /tmp/bp1.json
           grep -q '"supply_after_tokens": "995000000"' /tmp/bp1.json
