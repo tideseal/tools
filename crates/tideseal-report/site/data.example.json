@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "chain_id": 56,
+  "block_number": 0,
+  "block_timestamp": 0,
+  "engine": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "reservoir_wbnb_wei": "0",
+    "start_time": 0,
+    "epoch_duration": 604800,
+    "last_finalized_epoch": 0,
+    "last_twap_set": false,
+    "last_tsea_tick": 0,
+    "status": "EXAMPLE_ONLY_NOT_DEPLOYED"
+  },
+  "supply": {
+    "total_supply_wei": "0",
+    "total_supply_tokens": "0",
+    "burned_wei": "0"
+  },
+  "founder": {
+    "founder_pool": "0x0000000000000000000000000000000000000000",
+    "founder_lock": "0x0000000000000000000000000000000000000000",
+    "redeem_remaining_wei": "0",
+    "commitment_unvested_wei": "0",
+    "last_vest_month": 0,
+    "redeem_total_wei": "0",
+    "redeem_released_wei": "0",
+    "commitment_vested_wei": "0",
+    "commitment_claimed_wei": "0",
+    "founder_pool_tsea_wei": "0"
+  },
+  "pool": {
+    "address": "0x0000000000000000000000000000000000000000",
+    "tick": 0,
+    "observation_index": 0,
+    "observation_cardinality": 0,
+    "observation_cardinality_next": 0
+  },
+  "disclaimer": "EXAMPLE ONLY — no token is deployed. TSEA is a meme coin with no intrinsic value; no promise of price, listing, or return."
+}
