@@ -147,9 +147,9 @@ pub fn mean_tick(delta_cum: i128, window: u64) -> Result<i32, String> {
 /// Exact BurnEngine `_quoteAtTick` quote as a `BigUint`, mirroring Solidity's low- and
 /// high-ratio branches and their two-step floor arithmetic.
 ///
-/// Solidity returns `uint256`; for valid ticks and a `u128` `base_amount` the exact result always
-/// fits in `uint256` (the same input range BurnEngine can pass). The explicit `uint256` bound
-/// check keeps the mirror defensive if the signature is ever widened.
+/// Solidity returns `uint256` and `Math.mulDiv` reverts if the result exceeds `uint256`; at
+/// extreme ticks an arbitrary `u128` base amount can overflow, so the explicit bound check mirrors
+/// that revert. `quote_at_tick` / `tide_engine_quote` saturate or cap for the engine's reachable range.
 fn quote_at_tick_exact(
     tick: i32,
     base_amount: u128,
