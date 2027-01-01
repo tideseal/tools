@@ -12,7 +12,7 @@ feature-depth = 1
 # Unmaintained / unsound / notice advisories stay visible as warnings.
 # Vulnerability advisories fail the check unless listed below with a reason.
 ignore = [
-    { id = "RUSTSEC-2026-0387", reason = "Transitive crypto-bigint 0.5.5 via alloy/k256/elliptic-curve 0.13. The patched 0.7.x line is outside elliptic-curve 0.13's ^0.5 requirement. Track an alloy bump separately; do not hide new advisories." },
+    { id = "RUSTSEC-2026-0387", reason = "Accepted for now; follow-up: dependency update. Transitive crypto-bigint 0.5.5 via alloy/k256/elliptic-curve 0.13. The patched 0.7.x line is outside elliptic-curve 0.13's ^0.5 requirement." },
 ]
 
 [licenses]
