@@ -132,6 +132,14 @@ cargo run -p tideseal-report -- --rpc-url https://bsc-rpc.publicnode.com --engin
 
 The site folder is `crates/tideseal-report/site/` (`index.html` + `data.example.json`). Rename/copy the generated JSON to `data.json` next to `index.html`. The example file is illustrative only; the running site must never claim audited/deployed status unless true.
 
+## How to review / contribute
+
+This workspace is pre-launch tooling. It is not independently audited, and nothing here is deployed.
+
+- Contributors: read [CONTRIBUTING.md](CONTRIBUTING.md) for the toolchain, `cargo fmt` / Clippy / test commands, style, and pull-request conventions. CI runs those checks on every pull request.
+- Security reports: do not open a public issue. Use GitHub private vulnerability reporting on this repository and follow [SECURITY.md](SECURITY.md).
+- Auditors and reviewers of the **Solidity contracts** should use the public review call at https://github.com/tideseal/contracts/issues/9. That review is voluntary community feedback, not an independent audit.
+
 ## Other crates (next)
 
 - Future: ZK/PQC off-chain provers (SP1/RISC Zero, SLH-DSA signer) for the PQ roadmap only — no PQ claims for the token.

@@ -1,0 +1,8 @@
+# cargo-audit configuration. Keep ignores rare, explained, and listed in PRs.
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0387: accepted for now; follow-up: dependency update.
+    # Transitive via alloy -> k256 / alloy-signer -> elliptic-curve 0.13 -> crypto-bigint 0.5.5.
+    # Patched crypto-bigint is 0.7.6+, which elliptic-curve 0.13 cannot take (`^0.5`).
+    "RUSTSEC-2026-0387",
+]
